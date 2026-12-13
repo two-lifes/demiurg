@@ -1,5 +1,10 @@
+/add_repos/
 /firmware/*/backup/
+/tools/demiurg-bridge/captures/
+__pycache__/
 *.bin
 *.log
+*.pcap
+*.gpx
 .env
 .env.*

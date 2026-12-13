@@ -1,0 +1,50 @@
+# Demiurg Marauder · ESP32-C5
+
+Сборка **ESP32Marauder v1.21.1** с кастомным профилем `DEMIURG_MARAUDER` под аппаратную сборку **Demiurg v7** (Waveshare ESP32-C5-1U, TFT 2,8″ 240×320 ILI9341 + резистивный touch, GPS NEO-6M, CC1101 изолирован на шине SPI, без SD-карты и без батареи).
+
+## Распиновка профиля `DEMIURG_MARAUDER`
+
+| Сигнал | GPIO ESP32-C5 | Примечание |
+|---|---:|---|
+| `TFT_SCLK` | 8 | Общая шина SPI2 |
+| `TFT_MOSI` | 7 | Общая шина SPI2 |
+| `TFT_MISO` | 10 | `T_DO` + CC1101 MISO (TFT SDO свободен) |
+| `TFT_CS` / `DC` / `RST` | 2 / 9 / 1 | ST7789 (`ST7789_2_DRIVER`), 240×320, BGR, без инверсии (`MADCTL=0x08`) |
+| `TFT_BL` | −1 | Подсветка запитана от `3V3` напрямую |
+| `TOUCH_CS` | 3 | Резистивный тач, 500 кГц SPI |
+| `CC1101_CS_PIN` | 25 | Удерживается в `HIGH` при старте (MISO в Hi-Z) |
+| `GPS_TX` (RX1 ESP) | 4 | NEO-6M, 9600 бод (`GPS_RX = -1`) |
+
+## Настройка среды сборки (однократно)
+
+Среда разворачивается изолированно в `%LOCALAPPDATA%\Demiurg\marauder-tools` (ядро `esp32:esp32@3.3.4` + библиотеки из CI Marauder) и не затрагивает существующий `%LOCALAPPDATA%\Demiurg\esp32-tools` (`esp32@4.0.0`), используемый для `demiurg-diagnostics`.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup-toolchain.ps1
+```
+
+## Сборка и прошивка
+
+Только компиляция:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build-and-flash.ps1 -CompileOnly
+```
+
+Компиляция и прошивка на `COM5`:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build-and-flash.ps1 -Port COM5
+```
+
+## Калибровка тачскрина
+
+После первого запуска откройте `http://localhost:8080` (через `tools/demiurg-bridge/Start-Demiurg-Bridge.bat`) или Serial-монитор (`115200` бод) и отправьте команду:
+
+```text
+calibrate
+```
+
+Нажмите по очереди 4 угловых маркера (сначала портрет, затем ландшафт) — калибровка сохранится в NVS (`demiurg_cal`).
+
+## Живое сохранение `.pcap` / `.log` / `.gpx` на диск ПК
+
+Поскольку SD-карты нет, профиль `DEMIURG_MARAUDER` автоматически транслирует все буферы захватов по USB-Serial (`[BUF/FILE]` + `[BUF/BEGIN]...[BUF/CLOSE]` + `[BUF/EOF]`), если в настройках Marauder включён `SavePCAP` (включён по умолчанию). Для приёма, записи на диск и веб-интерфейса используйте [Demiurg Bridge](../../tools/demiurg-bridge/README.md).

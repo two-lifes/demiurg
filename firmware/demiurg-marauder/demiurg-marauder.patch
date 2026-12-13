@@ -1,0 +1,706 @@
+diff --git a/User_Setup_Select.h b/User_Setup_Select.h
+index de888d4..c7ec635 100644
+--- a/User_Setup_Select.h
++++ b/User_Setup_Select.h
+@@ -41,6 +41,7 @@
+ //#include <User_Setup_marauder_pancake.h>
+ //#include <User_Setup_ws_c5_35.h>
+ //#include <User_Setup_marauder_t_dongle_c5.h>
++//#include <User_Setup_demiurg.h>
+ 
+ //#include <User_Setups/Setup1_ILI9341.h>  // Setup file configured for my ILI9341
+ //#include <User_Setups/Setup2_ST7735.h>   // Setup file configured for my ST7735
+diff --git a/User_Setup_demiurg.h b/User_Setup_demiurg.h
+new file mode 100644
+index 0000000..8a8aab4
+--- /dev/null
++++ b/User_Setup_demiurg.h
+@@ -0,0 +1,33 @@
++// Marauder board: Demiurg v7 (Waveshare ESP32-C5-1U + 2.8" TFT 240x320 ST7789/ILI9341 + Resistive Touch)
++// Shared SPI2 bus: SCK=8, MOSI=7, MISO=10 (T_DO + CC1101 MISO; TFT SDO is unconnected).
++// TFT backlight (LED) is wired directly to 3V3 (TFT_BL = -1).
++// CC1101 CSN (GPIO25) is held HIGH by firmware during setup to keep its MISO tri-stated.
++// ST7789_2_DRIVER uses MADCTL=0x08 (MX=0, BGR) for rotation 0, matching demiurg-diagnostics Panel.h.
++
++#define ST7789_2_DRIVER
++
++#define TFT_WIDTH  240
++#define TFT_HEIGHT 320
++
++#define TFT_RGB_ORDER TFT_BGR
++#define TFT_INVERSION_OFF
++
++#define TFT_MISO  10
++#define TFT_MOSI  7
++#define TFT_SCLK  8
++#define TFT_CS    2
++#define TFT_DC    9
++#define TFT_RST   1
++#define TFT_BL   -1
++
++#define TOUCH_CS  3
++
++#define LOAD_GLCD
++#define LOAD_FONT2
++#define LOAD_FONT4
++#define LOAD_GFXFF
++#define SMOOTH_FONT
++
++#define SPI_FREQUENCY        20000000
++#define SPI_READ_FREQUENCY   16000000
++#define SPI_TOUCH_FREQUENCY   500000
+diff --git a/esp32_marauder/Buffer.cpp b/esp32_marauder/Buffer.cpp
+index d219a67..b920914 100644
+--- a/esp32_marauder/Buffer.cpp
++++ b/esp32_marauder/Buffer.cpp
+@@ -61,17 +61,32 @@ void Buffer::setDirectory(const char* path) {
+ void Buffer::openFile(const char* file_name, fs::FS* fs, bool serial, bool is_pcap, bool is_gpx) {
+   bool save_pcap = settings_obj.loadSetting<bool>("SavePCAP");
+   if (!save_pcap) {
++    if (this->serial && this->writing) {
++      closeSerial();
++    }
+     this->fs = NULL;
+     this->serial = false;
+     writing = false;
+     return;
+   }
++  if (this->serial && this->writing) {
++    closeSerial();
++  }
+   this->fs = fs;
+   this->serial = serial;
+   if (this->fs) {
+     createFile(file_name, is_pcap, is_gpx);
+   }
+   if (this->fs || this->serial) {
++    #ifdef DEMIURG_AUTO_SERIAL_STREAM
++      if (this->serial && !this->fs) {
++        const char* ext = is_pcap ? ".pcap" : (is_gpx ? ".gpx" : ".log");
++        this->fileName = String("/") + String(file_name) + ext;
++        Serial.print("\n[BUF/FILE]");
++        Serial.print(file_name);
++        Serial.println(ext);
++      }
++    #endif
+     open(is_pcap);
+   } else {
+     writing = false;
+@@ -266,3 +281,17 @@ void Buffer::save() {
+   }
+   if (output) output.close();
+ }
++
++void Buffer::closeSerial() {
++  if (!this->serial || !this->writing) return;
++  save();
++  portENTER_CRITICAL(&bufferMux);
++  writing = false;
++  this->serial = false;
++  bufSizeA = 0;
++  bufSizeB = 0;
++  portEXIT_CRITICAL(&bufferMux);
++  #ifdef DEMIURG_AUTO_SERIAL_STREAM
++    Serial.println("\n[BUF/EOF]");
++  #endif
++}
+diff --git a/esp32_marauder/Buffer.h b/esp32_marauder/Buffer.h
+index 7b06b4e..3001c73 100644
+--- a/esp32_marauder/Buffer.h
++++ b/esp32_marauder/Buffer.h
+@@ -25,6 +25,7 @@ class Buffer {
+     void append(wifi_promiscuous_pkt_t *packet, int len);
+     void append(String log);
+     void save();
++    void closeSerial();
+     String getFileName();
+     void setDirectory(const char* path);
+   private:
+diff --git a/esp32_marauder/CommandLine.cpp b/esp32_marauder/CommandLine.cpp
+index 971c6dd..e117159 100644
+--- a/esp32_marauder/CommandLine.cpp
++++ b/esp32_marauder/CommandLine.cpp
+@@ -839,6 +839,15 @@ void CommandLine::runCommand(String input) {
+   else if (cmd_args.get(0) == REBOOT_CMD)
+     ESP.restart();
+ 
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++  else if (cmd_args.get(0) == "calibrate") {
++    wifi_scan_obj.StartScan(WIFI_SCAN_OFF);
++    display_obj.calibrateTouchInteractive();
++    menu_function_obj.changeMenu(menu_function_obj.current_menu, true);
++    return;
++  }
++  #endif
++
+   //// WiFi/Bluetooth Scan/Attack commands
+   if (!wifi_scan_obj.scanning()) {
+     // Dump pcap/log to serial too, valid for all scan/attack commands
+diff --git a/esp32_marauder/Display.cpp b/esp32_marauder/Display.cpp
+index ef4eee8..5971eca 100644
+--- a/esp32_marauder/Display.cpp
++++ b/esp32_marauder/Display.cpp
+@@ -2,6 +2,9 @@
+ #include "BootSplashBitmap.h"
+ #include "DisplayLine.h"
+ #include "lang_var.h"
++#ifdef DEMIURG_MARAUDER_OVERRIDE
++  #include <Preferences.h>
++#endif
+ 
+ #ifdef HAS_SCREEN
+ 
+@@ -236,11 +239,29 @@ bool Display::isTouchHeld(uint16_t threshold) {
+ 
+ void Display::init() {
+   tft.init();
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    this->setCalData(false);
++  #endif
+   backlightOn();
+ }
+ 
+ void Display::setCalData(bool landscape) {
+   #if !defined(HAS_CYD_TOUCH) && !defined(HAS_CAP_TOUCH)
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      uint16_t savedCal[5] = {0};
++      Preferences prefs;
++      if (prefs.begin("demiurg_cal", true)) {
++        const char* key = landscape ? "cal_l" : "cal_p";
++        const size_t got = prefs.getBytesLength(key) == sizeof(savedCal)
++                             ? prefs.getBytes(key, savedCal, sizeof(savedCal))
++                             : 0;
++        prefs.end();
++        if (got == sizeof(savedCal) && savedCal[1] > 100 && savedCal[3] > 100) {
++          tft.setTouch(savedCal);
++          return;
++        }
++      }
++    #endif
+     if (!landscape) {
+       #ifdef TFT_SHIELD
+         uint16_t calData[5] = { 275, 3494, 361, 3528, 4 }; // tft.setRotation(0); // Portrait with TFT Shield
+@@ -273,6 +294,55 @@ void Display::setCalData(bool landscape) {
+   #endif
+ }
+ 
++#ifdef DEMIURG_MARAUDER_OVERRIDE
++void Display::calibrateTouchInteractive() {
++  uint16_t calP[5] = {0};
++  uint16_t calL[5] = {0};
++
++  tft.setRotation(SCREEN_ORIENTATION);
++  tft.fillScreen(TFT_BLACK);
++  tft.setTextColor(TFT_WHITE, TFT_BLACK);
++  tft.setTextSize(2);
++  tft.setCursor(16, 120);
++  tft.println("TOUCH CAL");
++  tft.setTextSize(1);
++  tft.setCursor(16, 152);
++  tft.println("Tap each corner arrow...");
++  Serial.println(F("[CAL] Portrait calibration: tap each corner arrow"));
++  tft.calibrateTouch(calP, TFT_MAGENTA, TFT_BLACK, 15);
++
++  // Derive landscape (rotation 1 = 90 deg CW from portrait 0) from portrait cal
++  // or calibrate landscape directly if needed.
++  tft.setRotation(1);
++  tft.fillScreen(TFT_BLACK);
++  tft.setTextColor(TFT_WHITE, TFT_BLACK);
++  tft.setTextSize(2);
++  tft.setCursor(20, 90);
++  tft.println("LANDSCAPE CAL");
++  tft.setTextSize(1);
++  tft.setCursor(20, 122);
++  tft.println("Tap each corner arrow...");
++  Serial.println(F("[CAL] Landscape calibration: tap each corner arrow"));
++  tft.calibrateTouch(calL, TFT_CYAN, TFT_BLACK, 15);
++
++  Preferences prefs;
++  bool ok = false;
++  if (prefs.begin("demiurg_cal", false)) {
++    ok = (prefs.putBytes("cal_p", calP, sizeof(calP)) == sizeof(calP)) &&
++         (prefs.putBytes("cal_l", calL, sizeof(calL)) == sizeof(calL));
++    prefs.end();
++  }
++
++  tft.setRotation(SCREEN_ORIENTATION);
++  tft.setTouch(calP);
++  tft.fillScreen(TFT_BLACK);
++
++  Serial.printf("[CAL] Portrait : {%u, %u, %u, %u, %u}\n", calP[0], calP[1], calP[2], calP[3], calP[4]);
++  Serial.printf("[CAL] Landscape: {%u, %u, %u, %u, %u}\n", calL[0], calL[1], calL[2], calL[3], calL[4]);
++  Serial.println(ok ? F("[CAL] Saved to NVS") : F("[CAL] Save failed (RAM only)"));
++}
++#endif
++
+ // Function to prepare the display and the menus
+ void Display::RunSetup() {
+   run_setup = false;
+diff --git a/esp32_marauder/Display.h b/esp32_marauder/Display.h
+index 5e4d853..b67c74d 100644
+--- a/esp32_marauder/Display.h
++++ b/esp32_marauder/Display.h
+@@ -184,6 +184,9 @@ class Display
+     void twoPartDisplay(String center_text);
+     void updateBanner(String msg);
+     void setCalData(bool landscape = false);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      void calibrateTouchInteractive();
++    #endif
+ };
+ #endif
+ #endif
+diff --git a/esp32_marauder/MenuFunctions.cpp b/esp32_marauder/MenuFunctions.cpp
+index 8b9bfe8..9d232e6 100644
+--- a/esp32_marauder/MenuFunctions.cpp
++++ b/esp32_marauder/MenuFunctions.cpp
+@@ -243,8 +243,96 @@ void MenuFunctions::buttonSelected(int b, int x, uint16_t text_offset) {
+   #endif
+ }
+ 
++#ifdef DEMIURG_MARAUDER_OVERRIDE
++namespace {
++constexpr uint16_t kDockTopY = 266;
++constexpr uint16_t kDockBtnY = 271;
++constexpr uint16_t kDockBtnW = 55;
++constexpr uint16_t kDockBtnH = 44;
++constexpr uint16_t kDockBtnX[4] = {4, 63, 122, 181};
++int8_t demiurg_dock_held = -1; // 0=BACK, 1=UP, 2=DOWN, 3=ENTER
++
++void drawDemiurgDockButton(int idx, bool pressed, bool can_back) {
++  if (idx < 0 || idx > 3) return;
++  const int16_t x = kDockBtnX[idx];
++  const int16_t y = kDockBtnY;
++  const int16_t w = kDockBtnW;
++  const int16_t h = kDockBtnH;
++  const int16_t cx = x + w / 2;
++  const int16_t iy = y + 14;
++
++  uint16_t fill = 0x18E3;    // Dark slate
++  uint16_t border = 0x4A69;  // Cool steel
++  uint16_t fg = 0xDEFB;      // Soft white
++
++  if (idx == 0) { // BACK
++    if (!can_back) {
++      fill = 0x10A2;
++      border = 0x3186;
++      fg = 0x52AA;
++    } else if (pressed) {
++      fill = 0xFD20;
++      border = TFT_WHITE;
++      fg = TFT_BLACK;
++    } else {
++      fill = 0x28E0;
++      border = 0xFD20;
++      fg = 0xFDE0;
++    }
++  } else if (idx == 3) { // ENTER
++    if (pressed) {
++      fill = TFT_CYAN;
++      border = TFT_WHITE;
++      fg = TFT_BLACK;
++    } else {
++      fill = 0x01C7;
++      border = TFT_CYAN;
++      fg = TFT_CYAN;
++    }
++  } else { // UP / DOWN
++    if (pressed) {
++      fill = 0xDEFB;
++      border = TFT_WHITE;
++      fg = TFT_BLACK;
++    }
++  }
++
++  display_obj.tft.fillRoundRect(x, y, w, h, 6, fill);
++  display_obj.tft.drawRoundRect(x, y, w, h, 6, border);
++
++  // Crisp vector icon in upper half of button
++  if (idx == 0) {
++    display_obj.tft.fillTriangle(cx - 5, iy, cx + 4, iy - 5, cx + 4, iy + 5, fg);
++  } else if (idx == 1) {
++    display_obj.tft.fillTriangle(cx, iy - 5, cx - 6, iy + 4, cx + 6, iy + 4, fg);
++  } else if (idx == 2) {
++    display_obj.tft.fillTriangle(cx, iy + 5, cx - 6, iy - 4, cx + 6, iy - 4, fg);
++  } else {
++    display_obj.tft.fillTriangle(cx + 5, iy, cx - 4, iy - 5, cx - 4, iy + 5, fg);
++  }
++
++  // Professional English label in lower half
++  static const char* kLabels[4] = {"BACK", "UP", "DOWN", "ENTER"};
++  const char* lbl = kLabels[idx];
++  const int16_t tw = strlen(lbl) * 6;
++  display_obj.tft.setFreeFont(NULL);
++  display_obj.tft.setTextSize(1);
++  display_obj.tft.setTextColor(fg, fill);
++  display_obj.tft.setCursor(cx - tw / 2, y + 29);
++  display_obj.tft.print(lbl);
++}
++} // namespace
++#endif
++
+ void MenuFunctions::displayMenuButtons() {
+-  #if defined(HAS_TOUCH) && !defined(MARAUDER_M5STACK_CORE2_AWS)
++  #if defined(DEMIURG_MARAUDER_OVERRIDE)
++    const bool can_back = (current_menu != &mainMenu) || (wifi_scan_obj.currentScanMode != WIFI_SCAN_OFF);
++    display_obj.tft.fillRect(0, kDockTopY, TFT_WIDTH, TFT_HEIGHT - kDockTopY, 0x0841);
++    display_obj.tft.drawFastHLine(0, kDockTopY, TFT_WIDTH, 0x4A69);
++    for (int i = 0; i < 4; i++) {
++      drawDemiurgDockButton(i, i == demiurg_dock_held, can_back);
++    }
++  #elif defined(HAS_TOUCH) && !defined(MARAUDER_M5STACK_CORE2_AWS)
+     // Draw lines to show each menu button
+     for (int i = 0; i < 3; i++) {
+ 
+@@ -424,7 +512,7 @@ void MenuFunctions::main(uint32_t currentTime)
+ 
+ 
+   // Brightness gesture: hold top or bottom zone 1.5s to enter brightness mode
+-  #ifdef HAS_ILI9341
++  #if defined(HAS_ILI9341) && !defined(DEMIURG_MARAUDER_OVERRIDE)
+     bool touching_menu_control = false;
+     if (pressed) {
+       for (uint8_t b = BUTTON_ARRAY_LEN; b < BUTTON_ARRAY_LEN + 3; b++) {
+@@ -771,43 +859,115 @@ void MenuFunctions::main(uint32_t currentTime)
+         }
+       }*/
+ 
+-      // Detect up, down, select
+-      int8_t menu_button;
++      // Detect up, down, select (4-button bottom dock on Demiurg; no direct row touch)
++      int8_t menu_button = -1;
+       const bool menu_navigation_active =
+           wifi_scan_obj.currentScanMode == WIFI_SCAN_OFF ||
+           wifi_scan_obj.currentScanMode == WIFI_CONNECTED ||
+           wifi_scan_obj.currentScanMode == OTA_UPDATE;
+-      if (menu_navigation_active) {
+-        const int8_t held_button =
+-            display_obj.menuButton(&t_x, &t_y, pressed, true);
+-        const int8_t released_button = menuTouchReleasedButton(
+-            menu_touch_button, held_button, pressed);
+-        menu_touch_button = held_button;
+-        #ifdef MARAUDER_M5STACK_CORE2_AWS
+-          // The FT6336 occasionally reports a brief empty sample while a
+-          // front control is held. Do not turn that gap into another tap.
+-          constexpr uint32_t core2_release_debounce_ms = 200;
+-          const bool up_event = menu_touch_up_repeat.updateDebounced(
+-              held_button == UP_BUTTON, currentTime,
+-              core2_release_debounce_ms);
+-          const bool down_event = menu_touch_down_repeat.updateDebounced(
+-              held_button == DOWN_BUTTON, currentTime,
+-              core2_release_debounce_ms);
+-        #else
+-          const bool up_event = menu_touch_up_repeat.update(
+-              held_button == UP_BUTTON, currentTime);
+-          const bool down_event = menu_touch_down_repeat.update(
+-              held_button == DOWN_BUTTON, currentTime);
+-        #endif
+-        menu_button = up_event ? UP_BUTTON :
+-                      down_event ? DOWN_BUTTON :
+-                      released_button == SELECT_BUTTON ? SELECT_BUTTON : -1;
+-      } else {
+-        menu_touch_up_repeat.reset();
+-        menu_touch_down_repeat.reset();
+-        menu_touch_button = -1;
+-        menu_button = display_obj.menuButton(&t_x, &t_y, pressed);
+-      }
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++        const bool dock_screen =
++            menu_navigation_active ||
++            wifi_scan_obj.currentScanMode == SHOW_INFO ||
++            wifi_scan_obj.currentScanMode == WIFI_SCAN_GPS_DATA ||
++            wifi_scan_obj.currentScanMode == WIFI_SCAN_GPS_NMEA ||
++            wifi_scan_obj.currentScanMode == GPS_TRACKER ||
++            wifi_scan_obj.currentScanMode == GPS_POI;
++
++        static uint32_t dock_lockout_until = 0;
++
++        if (dock_screen) {
++          const bool can_back = (current_menu != &mainMenu) || (wifi_scan_obj.currentScanMode != WIFI_SCAN_OFF);
++          int8_t cur_btn = -1;
++          if (pressed && currentTime >= dock_lockout_until && t_y >= kDockTopY) {
++            cur_btn = constrain((int)(t_x / 60), 0, 3);
++          }
++
++          // Update visual highlight on dock button state transitions
++          if (cur_btn != demiurg_dock_held) {
++            if (demiurg_dock_held >= 0) drawDemiurgDockButton(demiurg_dock_held, false, can_back);
++            if (cur_btn >= 0) drawDemiurgDockButton(cur_btn, true, can_back);
++          }
++
++          if (menu_navigation_active) {
++            const bool up_event = menu_touch_up_repeat.update(cur_btn == 1, currentTime);
++            const bool down_event = menu_touch_down_repeat.update(cur_btn == 2, currentTime);
++
++            if (up_event) {
++              menu_button = UP_BUTTON;
++            } else if (down_event) {
++              menu_button = DOWN_BUTTON;
++            } else if (!pressed && demiurg_dock_held == 3) {
++              dock_lockout_until = currentTime + 200;
++              menu_button = SELECT_BUTTON;
++            } else if (!pressed && demiurg_dock_held == 0 && can_back) {
++              dock_lockout_until = currentTime + 200;
++              demiurg_dock_held = -1;
++              if (current_menu && current_menu->parentMenu != NULL) {
++                this->changeMenu(current_menu->parentMenu, true);
++              } else if (current_menu && current_menu->list && current_menu->list->size() > 0 &&
++                         current_menu->list->get(0).name == text09) {
++                current_menu->list->get(0).callable();
++              } else if (current_menu != &mainMenu) {
++                this->changeMenu(&mainMenu, true);
++              }
++            }
++          } else {
++            // Info / GPS view screens: BACK or ENTER exits cleanly to parent menu
++            menu_touch_up_repeat.reset();
++            menu_touch_down_repeat.reset();
++            if (!pressed && (demiurg_dock_held == 0 || demiurg_dock_held == 3)) {
++              dock_lockout_until = currentTime + 200;
++              demiurg_dock_held = -1;
++              wifi_scan_obj.StartScan(WIFI_SCAN_OFF);
++              if (current_menu && current_menu->parentMenu != NULL) {
++                this->changeMenu(current_menu->parentMenu, true);
++              } else {
++                this->changeMenu(&mainMenu, true);
++              }
++            }
++          }
++
++          demiurg_dock_held = cur_btn;
++        } else {
++          menu_touch_up_repeat.reset();
++          menu_touch_down_repeat.reset();
++          demiurg_dock_held = -1;
++          menu_button = display_obj.menuButton(&t_x, &t_y, pressed);
++        }
++      #else
++        if (menu_navigation_active) {
++          const int8_t held_button =
++              display_obj.menuButton(&t_x, &t_y, pressed, true);
++          const int8_t released_button = menuTouchReleasedButton(
++              menu_touch_button, held_button, pressed);
++          menu_touch_button = held_button;
++          #ifdef MARAUDER_M5STACK_CORE2_AWS
++            // The FT6336 occasionally reports a brief empty sample while a
++            // front control is held. Do not turn that gap into another tap.
++            constexpr uint32_t core2_release_debounce_ms = 200;
++            const bool up_event = menu_touch_up_repeat.updateDebounced(
++                held_button == UP_BUTTON, currentTime,
++                core2_release_debounce_ms);
++            const bool down_event = menu_touch_down_repeat.updateDebounced(
++                held_button == DOWN_BUTTON, currentTime,
++                core2_release_debounce_ms);
++          #else
++            const bool up_event = menu_touch_up_repeat.update(
++                held_button == UP_BUTTON, currentTime);
++            const bool down_event = menu_touch_down_repeat.update(
++                held_button == DOWN_BUTTON, currentTime);
++          #endif
++          menu_button = up_event ? UP_BUTTON :
++                        down_event ? DOWN_BUTTON :
++                        released_button == SELECT_BUTTON ? SELECT_BUTTON : -1;
++        } else {
++          menu_touch_up_repeat.reset();
++          menu_touch_down_repeat.reset();
++          menu_touch_button = -1;
++          menu_button = display_obj.menuButton(&t_x, &t_y, pressed);
++        }
++      #endif
+ 
+       if (menu_button >= 0) {
+         if (menu_button == UP_BUTTON) {
+@@ -5567,7 +5727,12 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+       this->addNodes(menu, "Save/Load Files", TFTCYAN, SD_UPDATE, [this]() {
+         this->changeMenu(&saveFileMenu, true);
+       });
+-      #ifndef HAS_MINI_SCREEN
++      #if defined(DEMIURG_MARAUDER_OVERRIDE)
++        this->addNodes(menu, "Calibrate Touch", TFTYELLOW, SETTINGS, [this]() {
++          display_obj.calibrateTouchInteractive();
++          this->changeMenu(&deviceMenu, true);
++        });
++      #elif !defined(HAS_MINI_SCREEN)
+         this->addNodes(menu, "Brightness", TFTYELLOW, BRIGHTNESS, [this]() {
+           this->brightnessMode();
+         });
+diff --git a/esp32_marauder/WiFiScan.cpp b/esp32_marauder/WiFiScan.cpp
+index c79255d..4c75904 100644
+--- a/esp32_marauder/WiFiScan.cpp
++++ b/esp32_marauder/WiFiScan.cpp
+@@ -2800,6 +2800,9 @@ void WiFiScan::StartScan(uint8_t scan_mode, uint16_t color) {
+       digitalWrite(ACT_LED_PIN, LOW);
+     #endif
+     StopScan(scan_mode);
++    #ifdef DEMIURG_AUTO_SERIAL_STREAM
++      buffer_obj.closeSerial();
++    #endif
+   } else {
+     #ifdef HAS_ACT_LED
+       digitalWrite(ACT_LED_PIN, HIGH);
+@@ -3820,7 +3823,11 @@ void WiFiScan::startPcap(const char* file_name) {
+       sd_obj.supported ? &SD :
+     #endif
+     NULL,
+-    save_serial // Set with commandline options
++    #ifdef DEMIURG_AUTO_SERIAL_STREAM
++      true
++    #else
++      save_serial // Set with commandline options
++    #endif
+   );
+ }
+ 
+@@ -3831,7 +3838,11 @@ void WiFiScan::startLog(const char* file_name) {
+       sd_obj.supported ? &SD :
+     #endif
+     NULL,
+-    save_serial // Set with commandline options
++    #ifdef DEMIURG_AUTO_SERIAL_STREAM
++      true
++    #else
++      save_serial // Set with commandline options
++    #endif
+   );
+ }
+ 
+@@ -3842,7 +3853,11 @@ void WiFiScan::startGPX(const char* file_name) {
+       sd_obj.supported ? &SD :
+     #endif
+     NULL,
+-    save_serial // Set with commandline options
++    #ifdef DEMIURG_AUTO_SERIAL_STREAM
++      true
++    #else
++      save_serial // Set with commandline options
++    #endif
+   );
+ }
+ 
+diff --git a/esp32_marauder/configs.h b/esp32_marauder/configs.h
+index 435a4e1..132c4bf 100644
+--- a/esp32_marauder/configs.h
++++ b/esp32_marauder/configs.h
+@@ -53,6 +53,15 @@
+     #define MARAUDER_PANCAKE
+     #define MARAUDER_WS_C5_35_OVERRIDE
+   #endif
++
++  // Demiurg v7 custom hardware (Waveshare ESP32-C5-1U, 2.8" 240x320 ILI9341 +
++  // resistive SPI touch, NEO-6M GPS on GPIO4, CC1101 on shared SPI2 with CSN=GPIO25
++  // held HIGH, no SD card, no battery, USB-C powered with live Serial PCAP streaming).
++  //#define DEMIURG_MARAUDER
++  #ifdef DEMIURG_MARAUDER
++    #define MARAUDER_V8
++    #define DEMIURG_MARAUDER_OVERRIDE
++  #endif
+   //// END BOARD TARGETS
+ 
+   // The official Arduino board package supplies this identifier for the XIAO
+@@ -765,12 +774,25 @@
+     #undef USE_SD
+   #endif
+ 
++  // Demiurg v7 has no SD card, no battery, no ACT LED, and disables PSRAM by default.
++  // Apply feature overrides here so downstream buffer/I2C/GPS sections resolve cleanly.
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    #undef HAS_C5_SD
++    #undef HAS_SD
++    #undef USE_SD
++    #undef HAS_DIRECT_UPLOAD
++    #undef HAS_BATTERY
++    #undef HAS_ACT_LED
++    #undef HAS_PSRAM
++  #endif
++
+   // Conserve internal RAM on every supported target that has neither PSRAM
+   // nor an ESP32-C5. C5 targets retain their full capacities even when a
+   // particular board does not expose PSRAM.
+   #if !defined(HAS_PSRAM) && \
+       !defined(MARAUDER_C5) && !defined(MARAUDER_T_DONGLE_C5) && \
+-      !defined(XIAO_ESP32_C5) && !defined(DUAL_MINI_C5)
++      !defined(XIAO_ESP32_C5) && !defined(DUAL_MINI_C5) && \
++      !defined(DEMIURG_MARAUDER_OVERRIDE)
+     #define MARAUDER_NO_PSRAM_MEMORY_PROFILE
+   #endif
+   //// END BOARD FEATURES
+@@ -3586,4 +3608,38 @@
+   #define HAS_GPS_LC76G_I2C
+ #endif
+ 
++//// Demiurg v7 overrides (applied after MARAUDER_V8 defaults resolve)
++#ifdef DEMIURG_MARAUDER_OVERRIDE
++  #undef HARDWARE_NAME
++  #define HARDWARE_NAME "Demiurg Marauder"
++
++  // GY-GPSV3-NEO (NEO-6M) TX -> ESP32-C5 GPIO4 (UART1 RX); GPS RX unconnected.
++  #ifdef GPS_TX
++    #undef GPS_TX
++  #endif
++  #ifdef GPS_RX
++    #undef GPS_RX
++  #endif
++  #define GPS_TX 4
++  #define GPS_RX -1
++
++  // CC1101 stays mounted on shared SPI2 bus; hold CSN HIGH so MISO stays Hi-Z.
++  #define CC1101_CS_PIN 25
++
++  // Always stream PCAP/LOG/GPX buffers over USB-Serial when SavePCAP is enabled.
++  #define DEMIURG_AUTO_SERIAL_STREAM
++
++  // 4-button bottom dock layout (240x320 portrait):
++  // 9 comfortable 24px menu rows (y=39..263) + permanent 54px dock (y=266..319)
++  // with BACK, UP, DOWN, ENTER buttons (no direct row touch).
++  #undef BUTTON_SCREEN_LIMIT
++  #undef BUTTON_ARRAY_LEN
++  #undef KEY_Y
++  #undef KEY_H
++  #define BUTTON_SCREEN_LIMIT 9
++  #define BUTTON_ARRAY_LEN BUTTON_SCREEN_LIMIT
++  #define KEY_Y 51
++  #define KEY_H 24
++#endif
++
+ #endif
+diff --git a/esp32_marauder/esp32_marauder.ino b/esp32_marauder/esp32_marauder.ino
+index b5ca37d..271db98 100644
+--- a/esp32_marauder/esp32_marauder.ino
++++ b/esp32_marauder/esp32_marauder.ino
+@@ -212,6 +212,10 @@ uint32_t currentTime  = 0;
+       // (TFT_BL is -1 on this board).
+       #define BL_SETUP()       do {} while (0)
+       #define BL_SET(duty)     do { if (ws_backlight_bus_ready) ws_exio_write(WS_EXIO_PWM_REG, (duty)); } while (0)
++    #elif defined(DEMIURG_MARAUDER_OVERRIDE)
++      // Backlight LED pin is hardwired to 3V3 (TFT_BL is -1).
++      #define BL_SETUP()       do {} while (0)
++      #define BL_SET(duty)     do {} while (0)
+     #elif ESP_ARDUINO_VERSION_MAJOR >= 3
+       #define BL_SETUP()       ledcAttach(TFT_BL, BL_FREQ, BL_RESOLUTION)
+       #define BL_SET(duty)     ledcWrite(TFT_BL, (duty))
+@@ -353,7 +357,7 @@ void setup()
+     digitalWrite(POWER_HOLD_PIN, HIGH);
+   #endif
+   
+-  #if defined(HAS_SCREEN) && !defined(MARAUDER_POOM) && !defined(MARAUDER_M5STACK_CORE2_AWS) && !defined(MARAUDER_WS_C5_35)
++  #if defined(HAS_SCREEN) && !defined(MARAUDER_POOM) && !defined(MARAUDER_M5STACK_CORE2_AWS) && !defined(MARAUDER_WS_C5_35) && !defined(DEMIURG_MARAUDER_OVERRIDE)
+     pinMode(TFT_BL, OUTPUT);
+   #endif
+ 
+@@ -368,7 +372,16 @@ void setup()
+   #endif
+   
+   // Preset SPI CS pins to avoid bus conflicts
++  #ifdef CC1101_CS_PIN
++    pinMode(CC1101_CS_PIN, OUTPUT);
++    digitalWrite(CC1101_CS_PIN, HIGH);
++  #endif
++  #if defined(TOUCH_CS) && (TOUCH_CS >= 0)
++    pinMode(TOUCH_CS, OUTPUT);
++    digitalWrite(TOUCH_CS, HIGH);
++  #endif
+   #if defined(HAS_SCREEN) && !defined(MARAUDER_POOM)
++    pinMode(TFT_CS, OUTPUT);
+     digitalWrite(TFT_CS, HIGH);
+   #endif
+   

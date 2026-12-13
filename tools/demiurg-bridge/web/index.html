@@ -148,6 +148,9 @@
         <span class="dot rec"></span>
         <span id="rec-text">REC</span>
       </div>
+      <select id="port-select" onchange="changePort(this.value)" title="COM port" style="background:#1a2130;color:#e6edf3;border:1px solid #263147;border-radius:999px;padding:5px 10px;font-size:12px;font-family:var(--mono);outline:none;cursor:pointer;">
+        <option value="auto">Port: AUTO</option>
+      </select>
       <div class="pill">
         <span id="conn-dot" class="dot"></span>
         <span id="conn-text">Connecting...</span>
@@ -165,7 +168,10 @@
     <button onclick="sendCmd('sniffdeauth')">Sniff Deauth</button>
     <button onclick="sendCmd('wardrive')">Wardrive</button>
     <button onclick="sendCmd('sniffbt')">Scan BLE</button>
-    <button onclick="sendCmd('gpsdata')">GPS Data</button>
+    <button onclick="sendCmd('gpsdata')">GPS Status</button>
+    <button onclick="sendCmd('gps -g nmea')">NMEA</button>
+    <button onclick="sendCmd('subghz info')">Sub-GHz Info</button>
+    <button onclick="sendCmd('subghz sweep')">433 Sweep</button>
     <span class="sep"></span>
     <button class="stop" onclick="sendCmd('stopscan')">STOP SCAN</button>
     <span class="sep"></span>
@@ -303,11 +309,40 @@
       }
     }
 
+    function updatePortSelect(ports, requestedPort) {
+      const sel = document.getElementById('port-select');
+      if (!sel) return;
+      const desired = requestedPort || 'auto';
+      const opts = [{ value: 'auto', label: 'Port: AUTO' }];
+      if (Array.isArray(ports)) {
+        for (const p of ports) {
+          opts.push({ value: p.device, label: `${p.device} (${(p.description || '').slice(0, 22)})` });
+        }
+      }
+      if (desired !== 'auto' && !opts.some(o => o.value === desired)) {
+        opts.push({ value: desired, label: `${desired} (offline)` });
+      }
+      sel.innerHTML = '';
+      for (const o of opts) {
+        const el = document.createElement('option');
+        el.value = o.value;
+        el.textContent = o.label;
+        sel.appendChild(el);
+      }
+      sel.value = desired;
+    }
+
+    function changePort(port) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'set_port', port }));
+    }
+
     function applyStatus(s) {
       connDot.className = 'dot' + (s.connected ? ' ok' : '');
       connText.textContent = s.connected
         ? `${s.port} · ${s.baud}`
         : `${s.port} · ${s.serial_error || 'Disconnected'}`;
+      updatePortSelect(s.ports, s.requested_port);
       updateTelemetry(s.telemetry);
       updateCaptures(s.captures, s.active_capture, s.total_bytes_captured);
     }

@@ -115,6 +115,17 @@ if ($cContent -match '-fexceptions') {
 [System.IO.File]::WriteAllText($cf, $cContent, $utf8NoBom)
 Write-Host "    Ensured clean $cf"
 
+# Ensure GCC 15.2 (esp-rv32/2512) selects soft-float ilp32 multilib instead of hard-float rv32imafdc
+foreach ($flagName in @('c_flags', 'cpp_flags', 'ld_flags', 'S_flags')) {
+  $fp = Join-Path $libsTarget "esp32c5\flags\$flagName"
+  if (Test-Path $fp) {
+    $fc = [System.IO.File]::ReadAllText($fp).TrimStart([char]0xFEFF)
+    $fc = $fc -replace '-march=rv32imac_zicsr_zifencei(?!_zaamo_zalrsc)', '-march=rv32imac_zicsr_zifencei_zaamo_zalrsc -mabi=ilp32'
+    [System.IO.File]::WriteAllText($fp, $fc, $utf8NoBom)
+    Write-Host "    Ensured ilp32 multilib in $fp"
+  }
+}
+
 # 4. Clone pinned Marauder libraries
 $gitLibs = @(
   @{ Name = 'ESP32Ping';           Repo = 'https://github.com/marian-craciunescu/ESP32Ping.git'; Ref = '1.6' },

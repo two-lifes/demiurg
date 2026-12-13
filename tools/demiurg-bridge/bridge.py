@@ -48,6 +48,7 @@ class BridgeState:
         self.tx_queue: queue.Queue[str] = queue.Queue(maxsize=200)
         self.ws_clients: set[Any] = set()
         self.stop_event = threading.Event()
+        self.reconnect_event = threading.Event()
 
     def push_event(self, payload: dict[str, Any]) -> None:
         try:
@@ -83,6 +84,7 @@ class BridgeState:
         ]
         return {
             "type": "status",
+            "requested_port": self.requested_port,
             "port": self.port,
             "baud": self.baud,
             "ws_port": self.ws_port,
@@ -97,9 +99,12 @@ class BridgeState:
 
 
 def resolve_serial_port(requested: str) -> Optional[str]:
-    if requested.lower() != "auto":
-        return requested
     ports = list(serial.tools.list_ports.comports())
+    if requested.lower() != "auto":
+        for p in ports:
+            if p.device.upper() == requested.upper():
+                return p.device
+        return None
     # Prefer Waveshare ESP32-C5 CH343 UART or Espressif native USB-JTAG
     for p in ports:
         desc = f"{p.description} {p.hwid}".upper()
@@ -156,19 +161,32 @@ def serial_worker(state: BridgeState, mock: bool = False) -> None:
         return
 
     while not state.stop_event.is_set():
+        state.reconnect_event.clear()
         ser: Optional[serial.Serial] = None
         try:
             target_port = resolve_serial_port(state.requested_port)
             if not target_port:
-                raise FileNotFoundError("ESP32-C5 COM port not found (waiting for USB...)")
-            ser = serial.Serial(target_port, state.baud, timeout=0.05, write_timeout=1.0)
+                state.port = state.requested_port
+                if state.requested_port.lower() == "auto":
+                    raise RuntimeError("Waiting for Demiurg USB (CH343 / ESP32-C5)...")
+                raise RuntimeError(f"Port {state.requested_port} not found (unplugged or busy)")
+
+            ser = serial.Serial()
+            ser.port = target_port
+            ser.baudrate = state.baud
+            ser.timeout = 0.05
+            ser.write_timeout = 1.0
+            ser.dtr = False
+            ser.rts = False
+            ser.open()
+
             state.connected = True
             state.serial_error = ""
             state.port = target_port
             state.push_event(state.status_snapshot())
             on_line(f"[BRIDGE] Connected to {target_port} @ {state.baud} baud")
 
-            while not state.stop_event.is_set():
+            while not state.stop_event.is_set() and not state.reconnect_event.is_set():
                 # Drain outgoing CLI commands
                 while True:
                     try:
@@ -183,13 +201,18 @@ def serial_worker(state: BridgeState, mock: bool = False) -> None:
                 if chunk:
                     demux.feed(chunk)
         except Exception as exc:
-            if state.connected or state.serial_error != str(exc):
+            msg = str(exc)
+            if "PermissionError" in msg or "Access is denied" in msg or "Отказано в доступе" in msg:
+                msg = f"Port {state.port} busy (close flasher/monitor)"
+            elif "FileNotFoundError" in msg:
+                msg = f"Port {state.port} disconnected (reconnecting...)"
+            if state.connected or state.serial_error != msg:
                 state.connected = False
-                state.serial_error = str(exc)
+                state.serial_error = msg
                 state.push_event(state.status_snapshot())
             demux.flush()
             demux.close_capture()
-            time.sleep(1.5)
+            state.reconnect_event.wait(timeout=1.5)
         finally:
             if ser is not None:
                 try:
@@ -290,6 +313,11 @@ async def run_ws_server(state: BridgeState, host: str, ws_port: int) -> None:
                     cmd = str(msg.get("command", "")).strip()
                     if cmd:
                         state.tx_queue.put(cmd)
+                elif msg.get("type") == "set_port":
+                    new_port = str(msg.get("port", "auto")).strip() or "auto"
+                    state.requested_port = new_port
+                    state.reconnect_event.set()
+                    await websocket.send(json.dumps(state.status_snapshot(), ensure_ascii=False))
                 elif msg.get("type") == "refresh":
                     await websocket.send(json.dumps(state.status_snapshot(), ensure_ascii=False))
         except Exception:

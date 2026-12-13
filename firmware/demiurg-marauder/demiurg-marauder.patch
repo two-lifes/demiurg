@@ -117,7 +117,7 @@ index 7b06b4e..3001c73 100644
      void setDirectory(const char* path);
    private:
 diff --git a/esp32_marauder/CommandLine.cpp b/esp32_marauder/CommandLine.cpp
-index 971c6dd..a64d9df 100644
+index 971c6dd..f9dc8e6 100644
 --- a/esp32_marauder/CommandLine.cpp
 +++ b/esp32_marauder/CommandLine.cpp
 @@ -1,6 +1,9 @@
@@ -130,7 +130,7 @@ index 971c6dd..a64d9df 100644
  
  // GCOVR_EXCL_START -- serial protocol output depends on Arduino Serial.
  namespace {
-@@ -839,6 +842,21 @@ void CommandLine::runCommand(String input) {
+@@ -839,6 +842,40 @@ void CommandLine::runCommand(String input) {
    else if (cmd_args.get(0) == REBOOT_CMD)
      ESP.restart();
  
@@ -145,6 +145,25 @@ index 971c6dd..a64d9df 100644
 +    String sub = cmd_args.size() > 1 ? cmd_args.get(1) : "";
 +    String arg = cmd_args.size() > 2 ? cmd_args.get(2) : "";
 +    subghz_obj.handleCliCommand(sub, arg);
++    return;
++  }
++  else if (cmd_args.get(0) == "flashbang") {
++    String arg = cmd_args.size() > 1 ? cmd_args.get(1) : "";
++    if (arg == "off") {
++      rgbLedWriteOrdered(DEMIURG_RGB_LED_PIN, LED_COLOR_ORDER_RGB, 0, 0, 0);
++      if (wifi_scan_obj.currentScanMode == DEMIURG_FLASHBANG) {
++        wifi_scan_obj.currentScanMode = WIFI_SCAN_OFF;
++      }
++      Serial.println(F("[FLASHBANG] LED OFF"));
++    } else {
++      Serial.println(F("[FLASHBANG] Strobe test (GPIO27 WS2812)..."));
++      for (int i = 0; i < 12; ++i) {
++        rgbLedWriteOrdered(DEMIURG_RGB_LED_PIN, LED_COLOR_ORDER_RGB, (i & 1) ? 0 : 255, (i & 1) ? 0 : 255, (i & 1) ? 0 : 255);
++        delay(45);
++      }
++      rgbLedWriteOrdered(DEMIURG_RGB_LED_PIN, LED_COLOR_ORDER_RGB, 0, 0, 0);
++      Serial.println(F("[FLASHBANG] Done"));
++    }
 +    return;
 +  }
 +  #endif
@@ -8774,7 +8793,7 @@ index 0000000..097c0d9
 +
 +#endif // DEMIURG_MARAUDER_OVERRIDE
 diff --git a/esp32_marauder/Display.cpp b/esp32_marauder/Display.cpp
-index ef4eee8..0c49f6f 100644
+index ef4eee8..978a4f9 100644
 --- a/esp32_marauder/Display.cpp
 +++ b/esp32_marauder/Display.cpp
 @@ -2,6 +2,10 @@
@@ -8788,13 +8807,41 @@ index ef4eee8..0c49f6f 100644
  
  #ifdef HAS_SCREEN
  
-@@ -236,11 +240,29 @@ bool Display::isTouchHeld(uint16_t threshold) {
+@@ -48,6 +52,10 @@ bool cleanLogoPixel(int16_t x, int16_t y, int16_t width, int16_t height,
+   return white_neighbors >= 5;
+ }
+ 
++#ifdef DEMIURG_MARAUDER_OVERRIDE
++bool demiurg_panel_ready = false;
++#endif
++
+ }  // namespace
+ 
+ Display::Display()
+@@ -235,12 +243,46 @@ bool Display::isTouchHeld(uint16_t threshold) {
+ }
  
  void Display::init() {
-   tft.init();
 +  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    if (!demiurg_panel_ready) {
++      tft.init();
++      demiurg_panel_ready = true;
++    } else {
++      // Soft-reset display state without pulsing TFT_RST (eliminates ~700ms white/inverted flash on exit)
++      tft.resetViewport();
++      tft.setRotation(SCREEN_ORIENTATION);
++      tft.invertDisplay(false);
++      tft.setTextDatum(TL_DATUM);
++      tft.setTextWrap(true);
++      tft.setFreeFont(NULL);
++      tft.setTextSize(1);
++      tft.setCursor(0, 0);
++    }
 +    this->setCalData(false);
++    backlightOn();
++    return;
 +  #endif
+   tft.init();
    backlightOn();
  }
  
@@ -8818,7 +8865,7 @@ index ef4eee8..0c49f6f 100644
      if (!landscape) {
        #ifdef TFT_SHIELD
          uint16_t calData[5] = { 275, 3494, 361, 3528, 4 }; // tft.setRotation(0); // Portrait with TFT Shield
-@@ -273,6 +295,55 @@ void Display::setCalData(bool landscape) {
+@@ -273,6 +315,55 @@ void Display::setCalData(bool landscape) {
    #endif
  }
  
@@ -8874,7 +8921,17 @@ index ef4eee8..0c49f6f 100644
  // Function to prepare the display and the menus
  void Display::RunSetup() {
    run_setup = false;
-@@ -324,6 +395,71 @@ void Display::RunSetup() {
+@@ -295,6 +386,9 @@ void Display::RunSetup() {
+   #endif
+   
+   tft.init();
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    demiurg_panel_ready = true;
++  #endif
+ 
+   tft.setRotation(SCREEN_ORIENTATION);
+ 
+@@ -324,6 +418,71 @@ void Display::RunSetup() {
  }
  
  void Display::drawBootSplash() {
@@ -8946,7 +9003,7 @@ index ef4eee8..0c49f6f 100644
    const int16_t width = tft.width();
    const int16_t height = tft.height();
    #ifdef MARAUDER_POOM
-@@ -843,6 +979,63 @@ void Display::updateBanner(String msg)
+@@ -843,6 +1002,63 @@ void Display::updateBanner(String msg)
  
  void Display::buildBanner(String msg, int xpos)
  {
@@ -9396,7 +9453,7 @@ index 4003e9b..ba95853 100644
      type_t type_flag = GPSTYPE_NATIVE;
  
 diff --git a/esp32_marauder/MenuFunctions.cpp b/esp32_marauder/MenuFunctions.cpp
-index 8b9bfe8..0f0857e 100644
+index 8b9bfe8..0bf477a 100644
 --- a/esp32_marauder/MenuFunctions.cpp
 +++ b/esp32_marauder/MenuFunctions.cpp
 @@ -7,6 +7,9 @@
@@ -9409,7 +9466,7 @@ index 8b9bfe8..0f0857e 100644
  
  #ifdef HAS_SCREEN
  
-@@ -172,6 +175,205 @@ void MenuFunctions::updateMenuMarquee(uint32_t current_time) {
+@@ -172,6 +175,214 @@ void MenuFunctions::updateMenuMarquee(uint32_t current_time) {
    );
  }
  
@@ -9603,6 +9660,15 @@ index 8b9bfe8..0f0857e 100644
 +      t.drawLine(cx + 8, cy + 2, cx + 6, cy + 5, fg);
 +      break;
 +    }
++    case FLASHBANG_ICON: {
++      // FLASHBANG: Sharp 8-ray starburst + bright core
++      t.fillCircle(cx, cy, 3, fg);
++      t.drawFastVLine(cx, cy - 8, 17, fg);
++      t.drawFastHLine(cx - 8, cy, 17, fg);
++      t.drawLine(cx - 6, cy - 6, cx + 6, cy + 6, fg);
++      t.drawLine(cx - 6, cy + 6, cx + 6, cy - 6, fg);
++      break;
++    }
 +    default: {
 +      t.drawXBitmap(4, row_cy - (ICON_H / 2), menu_icons[icon], ICON_W, ICON_H, bg, fg);
 +      break;
@@ -9615,7 +9681,7 @@ index 8b9bfe8..0f0857e 100644
  void MenuFunctions::buttonNotSelected(int b, int x) {
    if (x == -1)
      x = b;
-@@ -190,14 +392,19 @@ void MenuFunctions::buttonNotSelected(int b, int x) {
+@@ -190,14 +401,19 @@ void MenuFunctions::buttonNotSelected(int b, int x) {
      display_obj.tft.setFreeFont(MENU_FONT);
      display_obj.key[b].initButton(&display_obj.tft, KEY_X, KEY_Y + b * (KEY_H + KEY_SPACING_Y), KEY_W, KEY_H, TFT_BLACK, TFT_BLACK, color, (char*)"", KEY_TEXTSIZE);
      display_obj.key[b].drawButton(false, this->menuLabelWindow(current_menu->list->get(x).name));
@@ -9643,7 +9709,7 @@ index 8b9bfe8..0f0857e 100644
      display_obj.tft.setFreeFont(NULL);
    #endif
  }
-@@ -221,30 +428,127 @@ void MenuFunctions::buttonSelected(int b, int x, uint16_t text_offset) {
+@@ -221,30 +437,211 @@ void MenuFunctions::buttonSelected(int b, int x, uint16_t text_offset) {
        uint16_t setting_color = current_menu->list->get(x).selected ? TFT_GREEN : TFT_RED;
        display_obj.key[b].initButton(&display_obj.tft, KEY_X, KEY_Y + b * (KEY_H + KEY_SPACING_Y), KEY_W, KEY_H, TFT_BLACK, TFT_LIGHTGREY, setting_color, (char*)"", KEY_TEXTSIZE);
        display_obj.key[b].drawButton(false, this->menuLabelWindow(current_menu->list->get(x).name, text_offset));
@@ -9698,6 +9764,90 @@ index 8b9bfe8..0f0857e 100644
 +constexpr uint16_t kDockBtnH = 44;
 +constexpr uint16_t kDockBtnX[4] = {4, 63, 122, 181};
 +int8_t demiurg_dock_held = -1; // 0=BACK, 1=UP, 2=DOWN, 3=ENTER
++
++// Flashbang (onboard WS2812 RGB LED on GPIO27 between USB-C ports)
++uint8_t fb_speed_idx = 1; // 0=ULTRA(25ms), 1=FAST(45ms), 2=MED(85ms), 3=SLOW(170ms), 4=TORCH
++uint8_t fb_color_idx = 0; // 0=WHITE, 1=POLICE R/B, 2=CYBER
++bool fb_phase = false;
++uint32_t fb_last_ms = 0;
++
++constexpr uint16_t kFbPeriods[] = {25, 45, 85, 170, 0};
++constexpr const char* kFbSpeedNames[] = {"ULTRA 25ms", "FAST 45ms", "MED 85ms", "SLOW 170ms", "TORCH MAX"};
++constexpr const char* kFbColorNames[] = {"WHITE STROBE", "POLICE R/B", "CYBER CYAN"};
++
++void writeDemiurgRgb(uint8_t r, uint8_t g, uint8_t b) {
++  // Waveshare ESP32-C5 onboard WS2812 uses RGB byte order (not default GRB)
++  rgbLedWriteOrdered(DEMIURG_RGB_LED_PIN, LED_COLOR_ORDER_RGB, r, g, b);
++}
++
++void stopDemiurgFlashbang() {
++  fb_phase = false;
++  writeDemiurgRgb(0, 0, 0);
++}
++
++void drawDemiurgFlashbang() {
++  auto& t = display_obj.tft;
++  t.setFreeFont(NULL);
++  t.setTextWrap(false);
++  t.fillRect(0, 52, SCREEN_WIDTH, 213, TFT_BLACK);
++
++  // Starburst emblem in center-top
++  const int16_t cx = SCREEN_WIDTH / 2;
++  const int16_t cy = 104;
++  const uint16_t accent = (fb_color_idx == 0) ? TFT_WHITE :
++                          (fb_color_idx == 1) ? TFT_RED : TFT_CYAN;
++  t.fillCircle(cx, cy, 10, accent);
++  t.drawCircle(cx, cy, 16, 0xFD20);
++  t.drawFastVLine(cx, cy - 28, 57, accent);
++  t.drawFastHLine(cx - 28, cy, 57, accent);
++  t.drawLine(cx - 20, cy - 20, cx + 20, cy + 20, accent);
++  t.drawLine(cx - 20, cy + 20, cx + 20, cy - 20, accent);
++
++  t.setTextSize(2);
++  t.setTextColor(TFT_WHITE, TFT_BLACK);
++  display_obj.showCenterText("FLASHBANG", 148);
++
++  t.setTextSize(1);
++  t.setTextColor(TFT_YELLOW, TFT_BLACK);
++  display_obj.showCenterText(kFbColorNames[fb_color_idx], 178);
++
++  t.setTextColor(TFT_CYAN, TFT_BLACK);
++  char sbuf[32];
++  snprintf(sbuf, sizeof(sbuf), "SPEED: %s", kFbSpeedNames[fb_speed_idx]);
++  display_obj.showCenterText(sbuf, 198);
++
++  t.setTextColor(0x8410, TFT_BLACK);
++  display_obj.showCenterText("LED GPIO27 (BETWEEN USB-C)", 222);
++
++  t.drawFastHLine(0, 252, SCREEN_WIDTH, 0x3186);
++  t.setCursor(6, 255);
++  t.print(F("UP/DN:SPEED"));
++  t.setCursor(158, 255);
++  t.print(F("ENT:MODE"));
++}
++
++void stepDemiurgFlashbang(uint32_t now) {
++  const uint16_t period = kFbPeriods[fb_speed_idx];
++  if (period == 0) {
++    if (!fb_phase) {
++      fb_phase = true;
++      if (fb_color_idx == 0) writeDemiurgRgb(255, 255, 255);
++      else if (fb_color_idx == 1) writeDemiurgRgb(255, 0, 0);
++      else writeDemiurgRgb(0, 255, 255);
++    }
++    return;
++  }
++  if (now - fb_last_ms < period) return;
++  fb_last_ms = now;
++  fb_phase = !fb_phase;
++  if (fb_color_idx == 0) {
++    writeDemiurgRgb(fb_phase ? 255 : 0, fb_phase ? 255 : 0, fb_phase ? 255 : 0);
++  } else if (fb_color_idx == 1) {
++    writeDemiurgRgb(fb_phase ? 255 : 0, 0, fb_phase ? 0 : 255);
++  } else {
++    writeDemiurgRgb(fb_phase ? 0 : 255, fb_phase ? 255 : 0, 255);
++  }
++}
 +
 +void drawDemiurgDockButton(int idx, bool pressed, bool can_back) {
 +  if (idx < 0 || idx > 3) return;
@@ -9784,7 +9934,7 @@ index 8b9bfe8..0f0857e 100644
      // Draw lines to show each menu button
      for (int i = 0; i < 3; i++) {
  
-@@ -321,7 +625,11 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -321,7 +718,12 @@ void MenuFunctions::main(uint32_t currentTime)
        (wifi_scan_obj.currentScanMode == WIFI_SCAN_GPS_DATA) ||
        (wifi_scan_obj.currentScanMode == GPS_POI) ||
        (wifi_scan_obj.currentScanMode == GPS_TRACKER) ||
@@ -9792,12 +9942,26 @@ index 8b9bfe8..0f0857e 100644
 +      (wifi_scan_obj.currentScanMode == WIFI_SCAN_GPS_NMEA)
 +      #ifdef DEMIURG_MARAUDER_OVERRIDE
 +        || isSubGhzScanMode(wifi_scan_obj.currentScanMode)
++        || (wifi_scan_obj.currentScanMode == DEMIURG_FLASHBANG)
 +      #endif
 +      ) {
      if (wifi_scan_obj.orient_display) {
        this->orientDisplay();
        wifi_scan_obj.orient_display = false;
-@@ -382,7 +690,11 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -358,6 +760,12 @@ void MenuFunctions::main(uint32_t currentTime)
+ 
+   this->updateMenuMarquee(currentTime);
+ 
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    if (wifi_scan_obj.currentScanMode == DEMIURG_FLASHBANG) {
++      stepDemiurgFlashbang(currentTime);
++    }
++  #endif
++
+ 
+   boolean pressed = false;
+   // This is code from bodmer's keypad example
+@@ -382,7 +790,12 @@ void MenuFunctions::main(uint32_t currentTime)
  	  (wifi_scan_obj.currentScanMode != WIFI_ATTACK_FUNNY_BEACON) &&
        (wifi_scan_obj.currentScanMode != WIFI_ATTACK_RICK_ROLL))
      #if defined(MARAUDER_V8)
@@ -9805,12 +9969,13 @@ index 8b9bfe8..0f0857e 100644
 +      if (wifi_scan_obj.currentScanMode != WIFI_SCAN_CSI_MOTION
 +          #ifdef DEMIURG_MARAUDER_OVERRIDE
 +            && !isSubGhzScanMode(wifi_scan_obj.currentScanMode)
++            && wifi_scan_obj.currentScanMode != DEMIURG_FLASHBANG
 +          #endif
 +      )
      #endif
      display_obj.displayBuffer();
  
-@@ -424,7 +736,7 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -424,7 +837,7 @@ void MenuFunctions::main(uint32_t currentTime)
  
  
    // Brightness gesture: hold top or bottom zone 1.5s to enter brightness mode
@@ -9819,7 +9984,7 @@ index 8b9bfe8..0f0857e 100644
      bool touching_menu_control = false;
      if (pressed) {
        for (uint8_t b = BUTTON_ARRAY_LEN; b < BUTTON_ARRAY_LEN + 3; b++) {
-@@ -500,7 +812,11 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -500,7 +913,12 @@ void MenuFunctions::main(uint32_t currentTime)
          (wifi_scan_obj.currentScanMode != WIFI_SCAN_GPS_DATA) &&
          (wifi_scan_obj.currentScanMode != GPS_POI) &&
          (wifi_scan_obj.currentScanMode != GPS_TRACKER) &&
@@ -9827,12 +9992,13 @@ index 8b9bfe8..0f0857e 100644
 +        (wifi_scan_obj.currentScanMode != WIFI_SCAN_GPS_NMEA)
 +        #ifdef DEMIURG_MARAUDER_OVERRIDE
 +          && !isSubGhzScanMode(wifi_scan_obj.currentScanMode)
++          && (wifi_scan_obj.currentScanMode != DEMIURG_FLASHBANG)
 +        #endif
 +        )
      {
        #if defined(HAS_CSI_MOTION)
          if (wifi_scan_obj.currentScanMode == WIFI_SCAN_CSI_MOTION) {
-@@ -771,43 +1087,148 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -771,43 +1189,171 @@ void MenuFunctions::main(uint32_t currentTime)
          }
        }*/
  
@@ -9883,6 +10049,7 @@ index 8b9bfe8..0f0857e 100644
 +            wifi_scan_obj.currentScanMode == WIFI_SCAN_GPS_NMEA ||
 +            wifi_scan_obj.currentScanMode == GPS_TRACKER ||
 +            wifi_scan_obj.currentScanMode == GPS_POI ||
++            wifi_scan_obj.currentScanMode == DEMIURG_FLASHBANG ||
 +            isSubGhzScanMode(wifi_scan_obj.currentScanMode);
 +
 +        static uint32_t dock_lockout_until = 0;
@@ -9927,6 +10094,24 @@ index 8b9bfe8..0f0857e 100644
 +            // Info / GPS / Sub-GHz view screens: BACK exits cleanly; UP/DOWN/ENTER control view
 +            menu_touch_up_repeat.reset();
 +            menu_touch_down_repeat.reset();
++            if (wifi_scan_obj.currentScanMode == DEMIURG_FLASHBANG) {
++              if (!pressed && demiurg_dock_held == 1) {
++                dock_lockout_until = currentTime + 160;
++                fb_speed_idx = (fb_speed_idx + 4) % 5;
++                fb_phase = false;
++                drawDemiurgFlashbang();
++              } else if (!pressed && demiurg_dock_held == 2) {
++                dock_lockout_until = currentTime + 160;
++                fb_speed_idx = (fb_speed_idx + 1) % 5;
++                fb_phase = false;
++                drawDemiurgFlashbang();
++              } else if (!pressed && demiurg_dock_held == 3) {
++                dock_lockout_until = currentTime + 180;
++                fb_color_idx = (fb_color_idx + 1) % 3;
++                fb_phase = false;
++                drawDemiurgFlashbang();
++              }
++            }
 +            if (isSubGhzScanMode(wifi_scan_obj.currentScanMode)) {
 +              if (!pressed && demiurg_dock_held == 1) {
 +                dock_lockout_until = currentTime + 160;
@@ -9956,7 +10141,11 @@ index 8b9bfe8..0f0857e 100644
 +            if (!pressed && demiurg_dock_held == 0) {
 +              dock_lockout_until = currentTime + 200;
 +              demiurg_dock_held = -1;
-+              if (isSubGhzScanMode(wifi_scan_obj.currentScanMode)) {
++              if (wifi_scan_obj.currentScanMode == DEMIURG_FLASHBANG) {
++                stopDemiurgFlashbang();
++                wifi_scan_obj.currentScanMode = WIFI_SCAN_OFF;
++                this->changeMenu(&deviceMenu, true);
++              } else if (isSubGhzScanMode(wifi_scan_obj.currentScanMode)) {
 +                subghz_obj.stop();
 +                wifi_scan_obj.currentScanMode = WIFI_SCAN_OFF;
 +                this->changeMenu(&subghzMenu, true);
@@ -10014,7 +10203,7 @@ index 8b9bfe8..0f0857e 100644
  
        if (menu_button >= 0) {
          if (menu_button == UP_BUTTON) {
-@@ -1345,6 +1766,10 @@ void MenuFunctions::battery2(bool initial)
+@@ -1345,6 +1891,10 @@ void MenuFunctions::battery2(bool initial)
  
  void MenuFunctions::updateStatusBar()
  {
@@ -10025,7 +10214,7 @@ index 8b9bfe8..0f0857e 100644
    display_obj.tft.setTextSize(1);
  
    bool status_changed = false;
-@@ -1550,6 +1975,10 @@ void MenuFunctions::updateStatusBar()
+@@ -1550,6 +2100,10 @@ void MenuFunctions::updateStatusBar()
  
  void MenuFunctions::drawStatusBar()
  {
@@ -10036,7 +10225,7 @@ index 8b9bfe8..0f0857e 100644
    display_obj.tft.setTextSize(1);
    #ifdef HAS_MINI_SCREEN
      display_obj.tft.setFreeFont(NULL);
-@@ -2248,6 +2677,12 @@ void MenuFunctions::RunSetup()
+@@ -2248,6 +2802,12 @@ void MenuFunctions::RunSetup()
        gpsInfoMenu.list = new LinkedList<MenuNode>();
      }
    #endif
@@ -10049,7 +10238,7 @@ index 8b9bfe8..0f0857e 100644
  
    // Device menu stuff
    failedUpdateMenu.list = new LinkedList<MenuNode>();
-@@ -2329,7 +2764,11 @@ void MenuFunctions::RunSetup()
+@@ -2329,7 +2889,11 @@ void MenuFunctions::RunSetup()
    reconMenu.buildKind = MenuBuildKind::RECON;
  
    // Work menu names
@@ -10062,7 +10251,7 @@ index 8b9bfe8..0f0857e 100644
    reconMenu.name = "Recon";
    wifiMenu.name = text_table1[7];
    deviceMenu.name = text_table1[9];
-@@ -2387,6 +2826,10 @@ void MenuFunctions::RunSetup()
+@@ -2387,6 +2951,10 @@ void MenuFunctions::RunSetup()
      gpsInfoMenu.name = "GPS Data";
      //wardrivingMenu.name = "Wardriving";
    #endif
@@ -10073,7 +10262,7 @@ index 8b9bfe8..0f0857e 100644
    htmlMenu.name = "EP HTML List";
    miniKbMenu.name = "Mini Keyboard";
  
-@@ -2532,16 +2975,46 @@ void MenuFunctions::RunSetup()
+@@ -2532,16 +3100,46 @@ void MenuFunctions::RunSetup()
          this->changeMenu(gpsPOIMenu.parentMenu, true);
        });
        this->addNodes(&gpsPOIMenu, "Mark POI", TFTCYAN, GPS_MENU, [this]() {
@@ -10130,7 +10319,7 @@ index 8b9bfe8..0f0857e 100644
        });
  
        // GPS Info Menu
-@@ -5006,30 +5479,60 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5006,30 +5604,60 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
  
    switch (menu->buildKind) {
      case MenuBuildKind::MAIN:
@@ -10212,7 +10401,7 @@ index 8b9bfe8..0f0857e 100644
        break;
  
      case MenuBuildKind::RECON:
-@@ -5567,7 +6070,12 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5567,7 +6195,22 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
        this->addNodes(menu, "Save/Load Files", TFTCYAN, SD_UPDATE, [this]() {
          this->changeMenu(&saveFileMenu, true);
        });
@@ -10222,11 +10411,21 @@ index 8b9bfe8..0f0857e 100644
 +          display_obj.calibrateTouchInteractive();
 +          this->changeMenu(&deviceMenu, true);
 +        });
++        this->addNodes(menu, "Flashbang", TFTWHITE, FLASHBANG_ICON, [this]() {
++          subghzViewMenu.name = "FLASHBANG";
++          fb_speed_idx = 1;
++          fb_color_idx = 0;
++          fb_phase = false;
++          fb_last_ms = 0;
++          wifi_scan_obj.currentScanMode = DEMIURG_FLASHBANG;
++          this->changeMenu(&subghzViewMenu, true);
++          drawDemiurgFlashbang();
++        });
 +      #elif !defined(HAS_MINI_SCREEN)
          this->addNodes(menu, "Brightness", TFTYELLOW, BRIGHTNESS, [this]() {
            this->brightnessMode();
          });
-@@ -5604,21 +6112,46 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5604,21 +6247,46 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
          this->addNodes(menu, text09, TFTLIGHTGREY, 0, [this]() {
            this->changeMenu(gpsMenu.parentMenu, true);
          });
@@ -10288,7 +10487,7 @@ index 8b9bfe8..0f0857e 100644
          this->addNodes(menu, "GPS POI", TFTCYAN, GPS_MENU, [this]() {
            wifi_scan_obj.StartScan(GPS_POI, TFT_CYAN);
            wifi_scan_obj.currentScanMode = WIFI_SCAN_OFF;
-@@ -5627,6 +6160,50 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5627,6 +6295,50 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
          break;
      #endif
  
@@ -10339,7 +10538,7 @@ index 8b9bfe8..0f0857e 100644
      case MenuBuildKind::EAGER:
        break;
    }
-@@ -5962,6 +6539,9 @@ void MenuFunctions::buildButtons(Menu *menu, int starting_index, const char* but
+@@ -5962,6 +6674,9 @@ void MenuFunctions::buildButtons(Menu *menu, int starting_index, const char* but
  
      #if defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
        display_obj.key[i].setLabelDatum(BUTTON_PADDING - (KEY_W / 2), 4, ML_DATUM);
@@ -10349,7 +10548,7 @@ index 8b9bfe8..0f0857e 100644
      #else
        display_obj.key[i].setLabelDatum(BUTTON_PADDING - (KEY_W / 2), 2, ML_DATUM);
      #endif
-@@ -6020,33 +6600,47 @@ void MenuFunctions::displayCurrentMenu(int start_index)
+@@ -6020,33 +6735,47 @@ void MenuFunctions::displayCurrentMenu(int start_index)
            uint16_t setting_color = current_menu->list->get(i).selected ? TFT_GREEN : TFT_RED;
            display_obj.key[i - start_index].initButton(&display_obj.tft, KEY_X, KEY_Y + (i - start_index) * (KEY_H + KEY_SPACING_Y), KEY_W, KEY_H, TFT_BLACK, TFT_LIGHTGREY, setting_color, (char*)"", KEY_TEXTSIZE);
            display_obj.key[i - start_index].drawButton(false, this->menuLabelWindow(current_menu->list->get(i).name));
@@ -10417,18 +10616,19 @@ index 8b9bfe8..0f0857e 100644
  
        #endif
 diff --git a/esp32_marauder/MenuFunctions.h b/esp32_marauder/MenuFunctions.h
-index 5764a6b..6748667 100644
+index 5764a6b..0867d7f 100644
 --- a/esp32_marauder/MenuFunctions.h
 +++ b/esp32_marauder/MenuFunctions.h
-@@ -109,6 +109,7 @@ extern Settings settings_obj;
+@@ -109,6 +109,8 @@ extern Settings settings_obj;
  #define FLOCK 41
  #define BRIGHTNESS 42
  #define SETTINGS 43
 +#define SUBGHZ_MENU 44
++#define FLASHBANG_ICON 45
  
  struct Menu;
  
-@@ -120,6 +121,9 @@ enum class MenuBuildKind : uint8_t {
+@@ -120,6 +122,9 @@ enum class MenuBuildKind : uint8_t {
    BLUETOOTH_ROOT,
    DEVICE_ROOT,
    GPS_ROOT,
@@ -10438,7 +10638,7 @@ index 5764a6b..6748667 100644
    WIFI_SCANNER,
    WIFI_SNIFFER,
    WIFI_ATTACK,
-@@ -228,6 +232,10 @@ class MenuFunctions
+@@ -228,6 +233,10 @@ class MenuFunctions
      #ifdef HAS_GPS
        Menu gpsMenu;   // H4W9 Added GPS Menu option to Main Menu
      #endif
@@ -10857,7 +11057,7 @@ index 00cc805..5dcde4c 100644
      void logPoint(String lat, String lon, float alt, String datetime, bool poi = false);
      void setMac();
 diff --git a/esp32_marauder/configs.h b/esp32_marauder/configs.h
-index 435a4e1..bb1873c 100644
+index 435a4e1..8447d97 100644
 --- a/esp32_marauder/configs.h
 +++ b/esp32_marauder/configs.h
 @@ -53,6 +53,15 @@
@@ -10903,7 +11103,7 @@ index 435a4e1..bb1873c 100644
      #define MARAUDER_NO_PSRAM_MEMORY_PROFILE
    #endif
    //// END BOARD FEATURES
-@@ -3586,4 +3608,52 @@
+@@ -3586,4 +3608,56 @@
    #define HAS_GPS_LC76G_I2C
  #endif
  
@@ -10926,6 +11126,10 @@ index 435a4e1..bb1873c 100644
 +  #define CC1101_CS_PIN   25
 +  #define CC1101_GDO0_PIN 23
 +  #define CC1101_GDO2_PIN 24
++
++  // Onboard Waveshare ESP32-C5 WS2812 RGB LED (between the two USB-C ports).
++  #define DEMIURG_RGB_LED_PIN 27
++  #define DEMIURG_FLASHBANG   96
 +
 +  // Always stream PCAP/LOG/GPX buffers over USB-Serial when SavePCAP is enabled.
 +  #define DEMIURG_AUTO_SERIAL_STREAM
@@ -10957,7 +11161,7 @@ index 435a4e1..bb1873c 100644
 +
  #endif
 diff --git a/esp32_marauder/esp32_marauder.ino b/esp32_marauder/esp32_marauder.ino
-index b5ca37d..c4313bb 100644
+index b5ca37d..96e9fd2 100644
 --- a/esp32_marauder/esp32_marauder.ino
 +++ b/esp32_marauder/esp32_marauder.ino
 @@ -21,6 +21,10 @@ https://www.online-utility.org/image/convert/to/XBM
@@ -11008,18 +11212,19 @@ index b5ca37d..c4313bb 100644
      digitalWrite(TFT_CS, HIGH);
    #endif
    
-@@ -485,6 +502,10 @@ void setup()
+@@ -485,6 +502,11 @@ void setup()
      gps_obj.begin();
    #endif
  
 +  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    rgbLedWrite(DEMIURG_RGB_LED_PIN, 0, 0, 0);
 +    subghz_obj.begin();
 +  #endif
 +
    #ifdef HAS_SCREEN  
      display_obj.tft.setTextColor(TFT_WHITE, TFT_BLACK);
    #endif
-@@ -555,6 +576,13 @@ void loop()
+@@ -555,6 +577,13 @@ void loop()
      gps_obj.main();
    #endif
  

@@ -1,0 +1,5 @@
+/firmware/*/backup/
+*.bin
+*.log
+.env
+.env.*

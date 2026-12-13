@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Demiurg v7 · Монтажная схема</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#172939;background:#edf1f3;font:16px/1.35 "Segoe UI",Arial,sans-serif}
+main{max-width:1640px;margin:auto;background:white;padding:20px 2vw}
+header,nav,.legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:12px}
+h1,h2,p{margin:0}h1{font-size:24px;letter-spacing:-.7px}h1 span{font-weight:400;color:#536572}
+button,select{font:inherit;color:inherit;background:white;border:1px solid #acbac3;border-radius:6px;padding:8px 13px;cursor:pointer}
+button[aria-pressed=true]{color:white;background:#163747;border-color:#163747}
+button:hover,select:hover{border-color:#163747}
+output{display:block;color:#154759;background:#e8f4f6;padding:10px 14px;font-weight:600;margin-bottom:8px}
+.sheet{display:none}.sheet.current{display:block}
+h2{display:none}
+.legend{font-size:15px;justify-content:space-between;gap:5px 16px;padding:6px 0}
+.legend strong{color:#a12718}
+.scroll{overflow:auto}
+svg{display:block;width:100%;min-width:1100px;font:600 18px "Segoe UI",Arial,sans-serif}
+svg text{dominant-baseline:central;user-select:none}
+.mono{font:600 17px Consolas,monospace}
+[data-wire]{cursor:pointer}
+[data-wire].dim{opacity:.115}
+.pad.dim{opacity:.52}
+.focus .pad:not([data-wire]){opacity:.4}
+.notes{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;border-top:1px solid #b1bfc9;padding:12px 0 0;font-size:15px}
+.notes b{display:block;margin-bottom:4px}
+@media(max-width:850px){.notes{grid-template-columns:1fr}nav{gap:6px}main{padding:12px}button,select{min-height:44px}}
+@page{size:A3 landscape;margin:9mm}
+@media print{
+ *{print-color-adjust:exact;-webkit-print-color-adjust:exact}
+ main{padding:0}body{background:white}
+ header,output{display:none}
+ h2{display:flex;justify-content:space-between;font-size:23px;border-bottom:1px solid #b1bfc9;padding-bottom:7px}
+ h2 span{font-weight:400}
+ .sheet{display:block;break-inside:avoid}
+ .sheet+.sheet{break-before:page}
+ .scroll{overflow:visible}
+ svg{min-width:0}
+ .legend,.notes{font-size:16px}
+ .notes{grid-template-columns:repeat(3,1fr)}
+ svg .dim,svg.focus .pad{opacity:1!important}
+}
+</style>
+<main>
+<header>
+<h1>Demiurg v7 <span> / Монтажная схема</span></h1>
+<nav aria-label="Вид схемы">
+<button id="front" aria-pressed="true">С лица</button>
+<button id="back" aria-pressed="false">Со стороны пайки</button>
+<select aria-label="Выделить цепь" id="pick"><option value="">Все провода</option></select>
+<button id="print">Печать обоих видов</button>
+</nav>
+</header>
+<output aria-live="polite" id="info"></output>
+<div id="pages"></div>
+<noscript>Для просмотра включите JavaScript или откройте PDF рядом с этим файлом.</noscript>
+</main>
+<script>
+'use strict'
+// Координаты заданы с лица. При перевороте позиции и имена контактов сохраняются.
+const W=1540, allPins={}, nets=[]
+const left='3V3 RST GPIO2 GPIO3 GPIO0 GPIO1 GPIO6 GPIO7 GPIO8 GPIO9 GPIO10 GPIO26 GPIO25 5V GND VBAT'.split(' ')
+const right='GND TX/11 RX/12 GPIO24 GPIO23 NC/15 GPIO27 GPIO4 GPIO5 NC GPIO28 GND D+/14 D−/13 GND VBAT'.split(' ')
+const tft='T_IRQ T_DO T_DIN T_CS T_CLK SDO LED SCK SDI DC RESET CS GND VCC'.split(' ')
+const radio='GND VCC GDO0 CSN SCK MOSI MISO/GDO1 GDO2'.split(' ')
+const gps=['VCC','RX','TX','GND']
+function register(prefix,names,position){
+  names.forEach((name,i)=>{const [x,y]=position(i);allPins[prefix+(i+1)]={x,y,name}})
+}
+register('L',left,i=>[628,190+i*34])
+register('R',right,i=>[912,190+i*34])
+register('T',tft,i=>[294,207+i*34])
+register('C',radio,i=>[1250+140*(i%2),201+78*Math.floor(i/2)])
+register('G',gps,i=>[1240,719-46*i])
+function connect(id,label,color,points,paths,joints=[],busY=0){
+  const pins=points.split(' ')
+  nets.push({id,label,color,pins,paths,joints,busY})
+  for(const key of pins) allPins[key].net=id
+}
+// На пересечениях рисуется просвет. Узлы одной цепи задаются явно.
+connect('clk','SCK','#006ac7','L9 T8 T5 C5',
+ ['M628 462 H355 V18 H1178 V357 H1250','M294 445 H355','M294 343 H355'],[[355,445],[355,343]],18)
+connect('mosi','MOSI','#008367','L8 T9 T3 C6',
+ ['M294 479 H379 V45 H1154 V378 H1320 V357 H1390','M294 275 H379','M628 428 H379'],[[379,275],[379,428]],45)
+connect('miso','MISO','#7843bb','L11 T2 C7',
+ ['M628 530 H403 V72 H1130 V435 H1250','M294 241 H403'],[[403,241]],72)
+connect('vcc','3V3','#c72833','L1 T14 T7 C2 G1',
+ ['M294 649 H540 V99 H1106 V719 H1240','M628 190 H540','M294 411 H540','M1106 222 H1320 V201 H1390'],[[540,190],[540,411],[1106,222]],99)
+connect('csn','CSN','#945326','L13 C4',['M628 598 H564 V126 H1082 V300 H1320 V279 H1390'],[],126)
+function route(id,label,color,a,b,x){
+  const p=allPins[a],q=allPins[b]
+  connect(id,label,color,a+' '+b,[`M${p.x} ${p.y} H${x} V${q.y} H${q.x}`])
+}
+route('lcd','TFT · CS','#c26200','L3','T12',430)
+route('touch','Touch · T_CS','#ad387c','L4','T4',452)
+route('irq','Touch · T_IRQ','#096e81','L5','T1',474)
+route('reset','TFT · RESET','#996024','L6','T11',496)
+route('dc','TFT · DC','#4e6696','L10','T10',518)
+route('gt','GND · TFT','#283640','L15','T13',586)
+route('g0','CC1101 · GDO0','#087d88','R5','C3',980)
+connect('g2','CC1101 · GDO2','#ae4779','R4 C8',['M912 292 H1008 V456 H1320 V435 H1390'])
+route('gc','GND · CC1101','#283640','R12','C1',1050)
+route('gg','GND · GPS','#283640','R15','G4',1028)
+route('rx','GPS · TX → RX1','#007884','R8','G3',958)
+route('tx','GPS · RX ← TX1','#b35200','R9','G2',982)
+function pinName(k){
+  const name=allPins[k].name
+  const side={T:'TFT',C:'CC1101',G:'GPS'}[k[0]]
+  return (side?side+' '+k.slice(1):'ESP '+k)+' · '+name
+}
+function diagram(back){
+  const X=x=>back?W-x:x
+  const group=back?'translate(1540,0) scale(-1,1)':''
+  const mirror=content=>`<g transform="${group}">${content}</g>`
+  function text(x,y,value,size=18,color='#fff',align='middle',style=''){
+    const anchor=back?({start:'end',end:'start'}[align]||align):align
+    return `<text x="${X(x)}" y="${y}" fill="${color}" text-anchor="${anchor}" style="font-size:${size}px" class="${style}">${value}</text>`
+  }
+  function box(x,y,w,h,r,fill,stroke='none'){
+    return `<rect x="${back?W-x-w:x}" y="${y}" width="${w}" height="${h}" rx="${r}" fill="${fill}" stroke="${stroke}"/>`
+  }
+  function dot(x,y,r,fill,stroke='none',sw=1){
+    return `<circle cx="${X(x)}" cy="${y}" r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}"/>`
+  }
+  function pcb(x,y,w,h,c){
+    return box(x,y,w,h,13,c)+[x+17,x+w-17].map(cx=>[y+17,y+h-17].map(cy=>dot(cx,cy,7,'white','#dec9a3',3)).join('')).join('')
+  }
+  const muted='#bed1db', metal='#d5dee0', ink='#1c3442', gold='#edbc69'
+  let boards=pcb(608,147,324,615,'#20313d')
+  boards+=text(770,164,'ESP32-C5',21)+text(691,164,'L',16,muted)+text(849,164,'R',16,muted)
+  boards+=box(733,205,74,134,5,back?'#293f4c':metal,'#607681')
+  if(!back){
+    boards+=box(740,212,60,30,3,ink)+text(770,284,'C5',24,ink)
+    boards+=box(745,388,50,48,3,'#101c24','#51626c')
+    for(let i=0;i<5;i++) boards+=box(743,465+i*17,13,7,1,gold)+box(780,465+i*17,17,7,1,metal)
+    boards+=text(744,615,'RST',13,muted)+text(796,615,'BOOT',13,muted)
+    for(const x of [744,796]) boards+=dot(x,643,11,'#17212b',metal,4)
+  }else{
+    boards+=text(770,268,'C5',22,muted)
+    for(let i=0;i<6;i++) boards+=box(744+i*9,360,4,284-i*14,2,'#304856')
+  }
+  for(const [x,name] of [[711,'USB'],[829,'UART']]){
+    boards+=box(x-37,731,74,42,5,metal)+box(x-30,762,60,6,3,ink)+text(x,746,name,15,ink)
+  }
+  boards+=text(770,792,'USB-C снизу',17,ink)
+  boards+=pcb(14,147,300,615,'#9b342e')
+  boards+=text(164,169,'TFT 2,8″  +  touch',21)
+  boards+=box(33,188,110,480,6,back?'#812c29':'#202f39',back?'#ba564b':metal)
+  boards+=text(88,683,'ESP',14)+text(162,706,back?'J1 открыта · SD свободен':'240 × 320 · SD свободен',17)
+  boards+=text(162,731,'МК6  SDO свободен',16)
+  boards+=text(164,792,back?'Как на фото с SD-слотом':'Экран к себе, МК справа',17,ink)
+  boards+=pcb(1206,127,275,367,'#124e76')
+  boards+=text(1343,145,'CC1101',21)
+  boards+=box(1481,257,22,104,4,'#c28d3d')+box(1503,270,31,78,3,gold)
+  for(let i=0;i<5;i++) boards+=box(1507+5*i,271,2,76,0,'#ba8839')
+  boards+=text(1343,477,back?'SMA слева':'SMA справа',16)
+  boards+=pcb(1219,511,306,251,'#28443e')
+  boards+=text(1372,530,'GPS  ·  NEO-6M',20)
+  boards+=box(1348,550,118,181,6,back?'#b0c9bd':metal,muted)
+  boards+=text(1372,742,'GY-GPSV3-NEO',16)
+  boards+=text(1372,792,'GND сверху, VCC снизу',17,ink)
+  function wire(n){
+    const paths=n.paths.map(d=>`<path d="${d}"/>`).join('')
+    const lines=[['transparent',16],['white',9],[n.color,4.4]].map(([c,w])=>
+       `<g stroke="${c}" stroke-width="${w}" fill="none" stroke-linejoin="round" stroke-linecap="round">${paths}</g>`).join('')
+    const bus=n.busY ? box(723,n.busY-12,94,24,6,n.color)+text(770,n.busY,n.label,17,'white','middle','mono') : ''
+    return `<g data-wire="${n.id}">${mirror(lines)}${bus}</g>`
+  }
+  const joins=nets.map(n=>`<g data-wire="${n.id}">${n.joints.map(([x,y])=>dot(x,y,7,n.color,'white',1.8)).join('')}</g>`).join('')
+  let pads=''
+  for(const [k,p] of Object.entries(allPins)){
+    const {x,y,name}=p, n=nets.find(v=>v.id===p.net)
+    const num=k.slice(1),kind=k[0], c=n?'white':'#a9b8bf'
+    const target=n?allPins[n.pins[0]].name.replace('GPIO','IO'):'—'
+    let label=''
+    if(kind==='L'||kind==='R'){
+      const d=kind==='L'?1:-1
+      label=text(x+21*d,y,num,14,muted,'middle','mono')+text(x+68*d,y,name,17,c,'middle','mono')
+    }else if(kind==='T'){
+      label=text(269,y,num,15,'#f3c9b8','middle','mono')+text(214,y,name,18,c,'middle','mono')
+      label+=box(49,y-12,78,24,4,'#122c38')+text(88,y,target,17,c,'middle','mono')
+    }else if(kind==='C'){
+      label=text(x+12,y-21,num+' '+name,17,c,'middle','mono')+text(x+19,y+1,target,16,'#ddf0ff','start','mono')
+    }else{
+      label=text(1291,y,num+' '+name,17,c,'middle','mono')+text(1407,y,target,17,ink,'middle','mono')
+    }
+    const pad=n ? dot(x,y,9.5,n.color,'#ffe0a2',2.6)+dot(x,y,3,'white') : dot(x,y,7,'#162b36','#bec3ba',2)
+    pads+=`<g class="pad" data-pin="${k}" ${n?'data-wire="'+n.id+'"':''}>${pad}${label}</g>`
+  }
+  return `<svg viewBox="0 0 1540 816" role="img" aria-label="Схема подключения к ESP32-C5, ${back?'со стороны пайки':'с лица'}">
+    ${boards}${nets.map(wire).join('')}${joins}${pads}</svg>`
+}
+const pages=document.getElementById('pages'),pick=document.getElementById('pick')
+const front=document.getElementById('front'),back=document.getElementById('back')
+const info=document.getElementById('info')
+for(const n of nets) pick.add(new Option(n.label,n.id))
+for(const flip of [false,true]){
+  const side=flip?'Со стороны пайки':'Вид с лица'
+  pages.insertAdjacentHTML('beforeend',`<section class="sheet">
+    <h2>Demiurg v7 / ${side}<span>Пробная сборка · ${flip?'2':'1'} / 2</span></h2>
+    <div class="legend"><strong>Пробная сборка · 3,3 В · J1 разомкнута · 5V и VBAT свободны</strong>
+    <span>● Соединение &nbsp; / &nbsp; Пересечение без точки — без контакта</span>
+    <span>IO = GPIO &nbsp; · &nbsp; ○ Свободно</span></div>
+    <div class="scroll">${diagram(flip)}</div>
+    <div class="notes">
+    <p><b>1 &nbsp; Питание проверять по одному модулю</b>Перепаивать только при отключённом USB. Сначала VCC и GND без сигналов. Проверить выход U2 дисплея и питание NEO-6M (2,7–3,6 В). LED подключать после проверки R6 и Q1.</p>
+    <p><b>2 &nbsp; Сигналы после сверки уровней</b>GPS сначала только TX → GPIO4. GPIO5 → RX добавить после проверки допустимого напряжения RX. RESET дисплея идёт на GPIO1. Линии L и R обозначены по лицевой стороне ESP.</p>
+    <p><b>3 &nbsp; Общая SPI после отдельных проверок</b>Подтянуть CS, T_CS и CSN к 3V3 через отдельные 10 кОм, если подтяжек нет. Объединять T_DO и MISO/GDO1 только если оба освобождают линию при снятии выбора. Проверить запас тока 3V3.</p>
+    </div></section>`)
+}
+function selectSide(flip){
+  front.setAttribute('aria-pressed',String(!flip))
+  back.setAttribute('aria-pressed',String(flip))
+  Array.from(pages.children).forEach((el,i)=>el.classList.toggle('current',i===Number(flip)))
+}
+function selectWire(id){
+  const n=nets.find(v=>v.id===id)
+  pick.value=id
+  for(const el of pages.querySelectorAll('[data-wire]')) el.classList.toggle('dim',!!n&&el.dataset.wire!==id)
+  for(const svg of pages.querySelectorAll('svg')) svg.classList.toggle('focus',!!n)
+  info.textContent=n?n.label+'    /    '+n.pins.map(pinName).join('   •   '):
+    'Выберите провод или контакт для подсветки всей цепи. При смене стороны схема зеркально отражается, USB-C остаются снизу.'
+}
+pages.addEventListener('click',e=>{
+  const id=e.target.closest('[data-wire]')?.dataset.wire
+  selectWire(id&&pick.value!==id?id:'')
+})
+pick.onchange=()=>selectWire(pick.value)
+front.onclick=()=>selectSide(false)
+back.onclick=()=>selectSide(true)
+document.getElementById('print').onclick=()=>window.print()
+selectSide(false)
+selectWire('')
+</script>
+</html>

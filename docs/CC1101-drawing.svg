@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420">
+  <rect width="760" height="420" fill="#ffffff"/>
+  <style>text{font-family:Arial,sans-serif;fill:#172538}.dim{stroke:#3d5874;fill:none}.guide{stroke:#92a5b8;stroke-dasharray:4 4}</style>
+  <text x="32" y="38" font-size="24" font-weight="bold">CC1101 · вид сверху</text>
+  <text x="32" y="66" font-size="15">Вид как на фото, размеры в мм</text>
+  <rect x="240" y="126" width="105.7" height="197.75" fill="#c6e8fa" stroke="#145579" stroke-width="2"/>
+  <path d="M270.1 132v-13h4v-51h37.5v51h4v13z" fill="#d8a33a" stroke="#916519" stroke-width="2"/>
+  <path class="guide" d="M240 182h105.7"/>
+  <g fill="white" stroke="#916519" stroke-width="2">
+    <circle cx="257.5" cy="182" r="7"/><circle cx="324" cy="182" r="7"/>
+  </g>
+  <g fill="#869bae">
+    <circle cx="266" cy="298" r="3"/><circle cx="284" cy="298" r="3"/><circle cx="302" cy="298" r="3"/><circle cx="320" cy="298" r="3"/>
+    <circle cx="266" cy="311" r="3"/><circle cx="284" cy="311" r="3"/><circle cx="302" cy="311" r="3"/><circle cx="320" cy="311" r="3"/>
+  </g>
+  <path class="dim" d="M211 126v197.75m-5-197.75h10m-10 197.75h10 M240 350h105.7m-105.7-5v10m105.7-10v10 M367 126v56m-5-56h10m-10 56h10 M240 212h105.7m-105.7-5v10m17.5-10v10m66.5-10v10m21.7-10v10"/>
+  <g font-size="15">
+    <text x="158" y="228">28,25</text>
+    <text x="277" y="373">15,1</text>
+    <text x="376" y="160">8</text>
+    <text x="238" y="234">2,5</text><text x="281" y="234">9,5</text><text x="325" y="234">3,1*</text>
+    <text x="393" y="84" font-weight="bold">Золотой антенный разъём</text>
+    <text x="393" y="107">9,5 × 6,5 × 6,5</text>
+    <text x="393" y="129">Контур и выступ за торец показаны условно</text>
+    <text x="393" y="222">Два отверстия под винты 2 мм</text>
+    <text x="393" y="254">Синяя плата, толщина 1,1</text>
+    <text x="393" y="305">Ряд контактов на противоположном торце</text>
+  </g>
+  <text x="32" y="399" font-size="14">* 3,1 мм по расчёту. Сторона отступа 2,5 мм показана условно.</text>
+</svg>

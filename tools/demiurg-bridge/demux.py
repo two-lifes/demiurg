@@ -57,11 +57,13 @@ class SerialDemuxer:
         captures_dir: Path,
         on_line: Optional[Callable[[str], None]] = None,
         on_capture_event: Optional[Callable[[str, dict], None]] = None,
+        on_protocol_line: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.captures_dir = Path(captures_dir)
         self.captures_dir.mkdir(parents=True, exist_ok=True)
         self.on_line = on_line
         self.on_capture_event = on_capture_event
+        self.on_protocol_line = on_protocol_line
 
         self._in_binary = False
         self._buf = bytearray()
@@ -161,6 +163,10 @@ class SerialDemuxer:
         if text.strip() == "[BUF/EOF]":
             self.close_capture()
             return
+        if text.startswith("@MARAUDER:"):
+            if self.on_protocol_line:
+                self.on_protocol_line(text)
+            return
         if self.on_line:
             self.on_line(text)
 
@@ -189,10 +195,16 @@ class SerialDemuxer:
                     del self._buf[: idx + len(MARK_BEGIN)]
                     self._in_binary = True
                     continue
-                keep = len(MARK_BEGIN) - 1
-                if len(self._buf) > keep:
-                    text_part = bytes(self._buf[:-keep])
-                    del self._buf[:-keep]
+                max_keep = min(len(self._buf), len(MARK_BEGIN) - 1)
+                keep = 0
+                for k in range(max_keep, 0, -1):
+                    if MARK_BEGIN.startswith(self._buf[-k:]):
+                        keep = k
+                        break
+                emit_len = len(self._buf) - keep
+                if emit_len > 0:
+                    text_part = bytes(self._buf[:emit_len])
+                    del self._buf[:emit_len]
                     self._append_text(text_part)
                 break
 

@@ -68,7 +68,7 @@
 
     main {
       display: grid;
-      grid-template-columns: 1fr 380px;
+      grid-template-columns: 1fr 420px;
       gap: 12px;
       padding: 12px 18px;
       overflow: hidden;
@@ -131,6 +131,30 @@
       padding: 4px 8px; border-radius: 5px; font-size: 11px; flex-shrink: 0;
     }
     a.dl:hover { border-color: var(--accent); }
+
+    .tabs { display: flex; gap: 4px; }
+    .tab-btn {
+      background: transparent; border: 1px solid transparent; color: var(--muted);
+      padding: 4px 9px; font-size: 11px; border-radius: 5px; text-transform: uppercase;
+    }
+    .tab-btn.active { background: #10324a; border-color: #0284c7; color: #bae6fd; }
+    .fs-bar-wrap { padding: 9px 12px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
+    .fs-bar-top { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 11px; color: var(--muted); margin-bottom: 5px; }
+    .fs-meter { height: 6px; background: #0b0e14; border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
+    .fs-meter-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.25s; }
+    .fs-meter-fill.warn { background: var(--warn); }
+    .fs-meter-fill.danger { background: var(--danger); }
+    .fs-actions { display: flex; flex-wrap: wrap; gap: 5px; padding: 8px 10px; border-bottom: 1px solid var(--border); align-items: center; }
+    .fs-actions button { padding: 4px 8px; font-size: 11px; }
+    .fs-path { font-family: var(--mono); font-size: 11px; color: var(--accent); margin-right: auto; overflow: hidden; text-overflow: ellipsis; }
+    .fs-progress { display: none; padding: 6px 12px; background: #0f2438; border-bottom: 1px solid #0284c7; font-family: var(--mono); font-size: 11px; color: #bae6fd; }
+    .badge { display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 700; margin-right: 6px; background: #263147; color: #cbd5e1; }
+    .badge.pcap { background: #1e3a5f; color: #7dd3fc; }
+    .badge.log { background: #14532d; color: #86efac; }
+    .badge.gpx { background: #422006; color: #fcd34d; }
+    .badge.dir { background: #3b2f10; color: #fbbf24; }
+    .row-btns { display: flex; gap: 4px; flex-shrink: 0; }
+    .row-btns button { padding: 3px 7px; font-size: 11px; }
 
     @media (max-width: 920px) {
       main { grid-template-columns: 1fr; grid-template-rows: 1fr 320px; }
@@ -210,10 +234,41 @@
 
       <section class="card">
         <div class="card-header">
-          <span>Saved Captures on PC Disk</span>
-          <button onclick="refreshStatus()">Refresh</button>
+          <div class="tabs">
+            <button id="tab-device" class="tab-btn active" onclick="switchStorageTab('device')">Device Flash</button>
+            <button id="tab-pc" class="tab-btn" onclick="switchStorageTab('pc')">PC Disk</button>
+          </div>
+          <button id="stream-toggle" onclick="toggleUsbStream()" title="Live USB PCAP Stream">Stream: OFF</button>
         </div>
-        <div id="captures" class="captures-list"></div>
+
+        <div id="pane-device" style="display:flex; flex-direction:column; flex:1; min-height:0;">
+          <div class="fs-bar-wrap">
+            <div class="fs-bar-top">
+              <span id="fs-label">LittleFS · —</span>
+              <span id="fs-free">Free: —</span>
+            </div>
+            <div class="fs-meter"><div id="fs-meter-fill" class="fs-meter-fill"></div></div>
+          </div>
+          <div class="fs-actions">
+            <span id="fs-path" class="fs-path">/</span>
+            <button id="fs-up-btn" onclick="fsGoUp()" style="display:none;">↑ Up</button>
+            <button onclick="refreshDeviceFs()">Refresh</button>
+            <button class="accent" onclick="syncAllDeviceFs()">Sync All</button>
+            <button onclick="triggerDeviceUpload()">Upload</button>
+            <button class="stop" onclick="formatDeviceFs()">Format</button>
+            <input id="fs-upload-input" type="file" style="display:none;" onchange="handleDeviceUpload(this)" />
+          </div>
+          <div id="fs-progress" class="fs-progress"></div>
+          <div id="device-files" class="captures-list"></div>
+        </div>
+
+        <div id="pane-pc" style="display:none; flex-direction:column; flex:1; min-height:0;">
+          <div class="fs-actions">
+            <span class="fs-path" style="color:var(--muted);">tools/demiurg-bridge/captures/</span>
+            <button onclick="refreshStatus()">Refresh</button>
+          </div>
+          <div id="captures" class="captures-list"></div>
+        </div>
       </section>
     </aside>
   </main>
@@ -337,6 +392,238 @@
       ws.send(JSON.stringify({ type: 'set_port', port }));
     }
 
+    let lastConnected = false;
+    let currentFsDir = '/';
+    let usbStreamEnabled = false;
+
+    function switchStorageTab(tab) {
+      document.getElementById('tab-device').classList.toggle('active', tab === 'device');
+      document.getElementById('tab-pc').classList.toggle('active', tab === 'pc');
+      document.getElementById('pane-device').style.display = tab === 'device' ? 'flex' : 'none';
+      document.getElementById('pane-pc').style.display = tab === 'pc' ? 'flex' : 'none';
+      if (tab === 'device') refreshDeviceFs();
+      else refreshStatus();
+    }
+
+    function fileBadge(entry) {
+      if (entry.dir) return '<span class="badge dir">DIR</span>';
+      const n = (entry.name || '').toLowerCase();
+      if (n.endsWith('.pcap')) return '<span class="badge pcap">PCAP</span>';
+      if (n.endsWith('.log') || n.endsWith('.rlog')) return '<span class="badge log">LOG</span>';
+      if (n.endsWith('.gpx')) return '<span class="badge gpx">GPX</span>';
+      if (n.endsWith('.html')) return '<span class="badge pcap">HTML</span>';
+      return '<span class="badge">FILE</span>';
+    }
+
+    function setFsProgress(text) {
+      const el = document.getElementById('fs-progress');
+      if (!text) {
+        el.style.display = 'none';
+        el.textContent = '';
+      } else {
+        el.style.display = 'block';
+        el.textContent = text;
+      }
+    }
+
+    function updateStreamBtn(on) {
+      usbStreamEnabled = !!on;
+      const btn = document.getElementById('stream-toggle');
+      if (!btn) return;
+      btn.textContent = usbStreamEnabled ? 'Stream: ON' : 'Stream: OFF';
+      btn.className = usbStreamEnabled ? 'accent' : '';
+    }
+
+    async function toggleUsbStream() {
+      const res = await fetch('/api/device/fs/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !usbStreamEnabled }),
+      }).then(r => r.json()).catch(() => ({ ok: false }));
+      if (res.ok) {
+        updateStreamBtn(res.stream);
+        appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Live USB PCAP stream: ${res.stream ? 'ON' : 'OFF'}`);
+      }
+    }
+
+    async function refreshDeviceFs(dirOverride) {
+      if (typeof dirOverride === 'string') currentFsDir = dirOverride;
+      const listEl = document.getElementById('device-files');
+      document.getElementById('fs-path').textContent = currentFsDir;
+      document.getElementById('fs-up-btn').style.display = currentFsDir !== '/' ? 'inline-block' : 'none';
+
+      try {
+        const info = await fetch('/api/device/fs/info').then(r => r.json());
+        if (info && info.mounted) {
+          const used = info.used || 0;
+          const total = info.total || 1;
+          const free = info.free || 0;
+          const pct = Math.min(100, Math.round((used / total) * 100));
+          document.getElementById('fs-label').textContent = `LittleFS · ${fmtBytes(used)} / ${fmtBytes(total)}`;
+          document.getElementById('fs-free').textContent = `Free: ${fmtBytes(free)} (${100 - pct}%)`;
+          const fill = document.getElementById('fs-meter-fill');
+          fill.style.width = `${pct}%`;
+          fill.className = 'fs-meter-fill' + (pct >= 92 ? ' danger' : pct >= 78 ? ' warn' : '');
+          updateStreamBtn(info.stream);
+        } else {
+          document.getElementById('fs-label').textContent = `LittleFS · ${info.code || 'offline'}`;
+          document.getElementById('fs-free').textContent = 'Free: —';
+          listEl.innerHTML = '<div style="color:#64748b;padding:12px;font-size:12px;">Подключите Demiurg по USB и остановите активный скан для просмотра файлов.</div>';
+          return;
+        }
+
+        const listing = await fetch(`/api/device/fs/list?dir=${encodeURIComponent(currentFsDir)}`).then(r => r.json());
+        listEl.innerHTML = '';
+        if (!listing.ok) {
+          listEl.innerHTML = `<div style="color:#f59e0b;padding:12px;font-size:12px;">Ошибка чтения: ${listing.code || 'ERR'}</div>`;
+          return;
+        }
+        const entries = listing.entries || [];
+        if (entries.length === 0) {
+          listEl.innerHTML = '<div style="color:#64748b;padding:12px;font-size:12px;">Папка пуста. Запустите Sniffer / Wardrive / GPS POI на приборе.</div>';
+          return;
+        }
+        for (const e of entries) {
+          const row = document.createElement('div');
+          row.className = 'cap-item';
+          const left = document.createElement('div');
+          left.style.minWidth = '0';
+          left.style.flex = '1';
+          const title = document.createElement('div');
+          title.style.overflow = 'hidden';
+          title.style.textOverflow = 'ellipsis';
+          title.innerHTML = fileBadge(e);
+          title.appendChild(document.createTextNode(e.name));
+          const meta = document.createElement('div');
+          meta.className = 'cap-meta';
+          meta.textContent = e.dir ? e.path : `${fmtBytes(e.size)} · ${e.path}`;
+          left.appendChild(title);
+          left.appendChild(meta);
+
+          const btns = document.createElement('div');
+          btns.className = 'row-btns';
+          if (e.dir) {
+            const openBtn = document.createElement('button');
+            openBtn.className = 'accent';
+            openBtn.textContent = 'Open';
+            openBtn.onclick = () => refreshDeviceFs(e.path);
+            btns.appendChild(openBtn);
+          } else {
+            const pullBtn = document.createElement('button');
+            pullBtn.className = 'accent';
+            pullBtn.textContent = 'Pull → PC';
+            pullBtn.onclick = () => pullDeviceFile(e.path);
+            btns.appendChild(pullBtn);
+          }
+          if (e.path !== '/SCRIPTS') {
+            const delBtn = document.createElement('button');
+            delBtn.className = 'stop';
+            delBtn.textContent = 'Del';
+            delBtn.onclick = () => deleteDevicePath(e.path, e.dir);
+            btns.appendChild(delBtn);
+          }
+          row.appendChild(left);
+          row.appendChild(btns);
+          listEl.appendChild(row);
+        }
+      } catch (err) {
+        listEl.innerHTML = `<div style="color:#ef4444;padding:12px;font-size:12px;">Ошибка запроса: ${err}</div>`;
+      }
+    }
+
+    function fsGoUp() {
+      if (currentFsDir === '/') return;
+      const idx = currentFsDir.lastIndexOf('/');
+      refreshDeviceFs(idx <= 0 ? '/' : currentFsDir.slice(0, idx));
+    }
+
+    async function pullDeviceFile(devPath) {
+      setFsProgress(`Скачивание ${devPath}...`);
+      const res = await fetch('/api/device/fs/pull', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: devPath }),
+      }).then(r => r.json()).catch(e => ({ ok: false, code: String(e) }));
+      setFsProgress('');
+      if (res.ok) {
+        appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Pulled ${devPath} (${fmtBytes(res.bytes)}, CRC32 ${res.crc32}) -> ${res.filename}`);
+        window.open(res.download_url, '_blank');
+      } else {
+        appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Pull failed (${devPath}): ${res.code}`);
+      }
+    }
+
+    async function syncAllDeviceFs() {
+      setFsProgress('Синхронизация всех новых файлов с Demiurg...');
+      const res = await fetch('/api/device/fs/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        .then(r => r.json()).catch(e => ({ ok: false, code: String(e) }));
+      setFsProgress('');
+      const pulled = (res.pulled || []).length;
+      const skipped = (res.skipped || []).length;
+      const errs = (res.errors || []).length;
+      appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Sync done: pulled ${pulled}, skipped ${skipped}, errors ${errs}`);
+      refreshStatus();
+    }
+
+    function triggerDeviceUpload() {
+      document.getElementById('fs-upload-input').click();
+    }
+
+    async function handleDeviceUpload(input) {
+      const file = input.files && input.files[0];
+      input.value = '';
+      if (!file) return;
+      const targetDir = currentFsDir === '/' ? '' : currentFsDir;
+      const devPath = `${targetDir}/${file.name}`;
+      setFsProgress(`Загрузка ${devPath} (${fmtBytes(file.size)})...`);
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      const data_b64 = btoa(bin);
+      const res = await fetch('/api/device/fs/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: devPath, data_b64 }),
+      }).then(r => r.json()).catch(e => ({ ok: false, code: String(e) }));
+      setFsProgress('');
+      if (res.ok) {
+        appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Uploaded ${res.path} (${fmtBytes(res.bytes)}, CRC32 ${res.crc32})`);
+        refreshDeviceFs();
+      } else {
+        appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Upload failed: ${res.code}`);
+      }
+    }
+
+    async function deleteDevicePath(devPath, isDir) {
+      if (!confirm(`Удалить ${isDir ? 'папку' : 'файл'} ${devPath} из памяти Demiurg?`)) return;
+      const res = await fetch('/api/device/fs/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: devPath }),
+      }).then(r => r.json()).catch(() => ({ ok: false }));
+      if (res.ok) {
+        appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Deleted ${devPath}`);
+        refreshDeviceFs();
+      } else {
+        appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Delete failed: ${res.code}`);
+      }
+    }
+
+    async function formatDeviceFs() {
+      if (!confirm('Очистить ВСЮ внутреннюю память LittleFS (27 МБ) на Demiurg? Настройки Wi-Fi и калибровка НЕ пострадают.')) return;
+      if (!confirm('Точно отформатировать раздел storage? Все сохранённые .pcap/.log/.gpx на приборе будут удалены.')) return;
+      setFsProgress('Форматирование LittleFS (до 15 сек)...');
+      const res = await fetch('/api/device/fs/format', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      }).then(r => r.json()).catch(() => ({ ok: false }));
+      setFsProgress('');
+      appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Format storage: ${res.ok ? 'OK' : (res.code || 'FAILED')}`);
+      refreshDeviceFs('/');
+    }
+
     function applyStatus(s) {
       connDot.className = 'dot' + (s.connected ? ' ok' : '');
       connText.textContent = s.connected
@@ -345,6 +632,10 @@
       updatePortSelect(s.ports, s.requested_port);
       updateTelemetry(s.telemetry);
       updateCaptures(s.captures, s.active_capture, s.total_bytes_captured);
+      if (s.connected && !lastConnected) {
+        setTimeout(() => refreshDeviceFs(), 400);
+      }
+      lastConnected = !!s.connected;
     }
 
     function connect() {
@@ -353,6 +644,7 @@
       ws.onclose = () => {
         connDot.className = 'dot';
         connText.textContent = 'Bridge Offline (reconnecting...)';
+        lastConnected = false;
         setTimeout(connect, 1500);
       };
       ws.onmessage = (ev) => {
@@ -369,6 +661,13 @@
           updateTelemetry(msg.telemetry);
         } else if (msg.type === 'capture_opened' || msg.type === 'capture_progress' || msg.type === 'capture_closed') {
           updateCaptures(msg.captures, msg.capture, msg.total_bytes_captured);
+        } else if (msg.type === 'fs_progress') {
+          if (msg.op === 'done') {
+            setFsProgress('');
+          } else {
+            const pct = msg.total ? Math.round((msg.done / msg.total) * 100) : 0;
+            setFsProgress(`${msg.op === 'upload' ? 'Загрузка' : 'Скачивание'} ${msg.path}: ${fmtBytes(msg.done)} / ${fmtBytes(msg.total)} (${pct}%)`);
+          }
         }
       };
     }

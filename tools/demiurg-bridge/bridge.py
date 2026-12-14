@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import datetime as _dt
 import http.server
 import json
@@ -14,6 +15,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+import zlib
 from pathlib import Path
 from typing import Any, Optional
 
@@ -21,7 +23,7 @@ import serial
 import serial.tools.list_ports
 import websockets
 
-from demux import SerialDemuxer, TelemetryStats
+from demux import SerialDemuxer, TelemetryStats, sanitize_filename
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
@@ -49,6 +51,7 @@ class BridgeState:
         self.ws_clients: set[Any] = set()
         self.stop_event = threading.Event()
         self.reconnect_event = threading.Event()
+        self.fs_client = DeviceFsClient(self)
 
     def push_event(self, payload: dict[str, Any]) -> None:
         try:
@@ -98,6 +101,269 @@ class BridgeState:
         }
 
 
+class DeviceFsClient:
+    """Thread-safe RPC client for Demiurg LittleFS (@MARAUDER: fs & sdstream)."""
+
+    def __init__(self, state: BridgeState) -> None:
+        self.state = state
+        self._rpc_lock = threading.Lock()
+        self._inner_lock = threading.Lock()
+        self._event = threading.Event()
+        self._mode: Optional[str] = None  # "fs" or "sdstream"
+        self._expected_action: str = ""
+        self._result: Optional[dict[str, Any]] = None
+        self._stream_buf = bytearray()
+        self._stream_expected = 0
+        self._stream_path = ""
+        self._last_progress_ts = 0.0
+
+    def handle_protocol_line(self, line: str) -> None:
+        if not line.startswith("@MARAUDER:"):
+            return
+        payload = line[len("@MARAUDER:") :]
+        with self._inner_lock:
+            mode = self._mode
+            if mode is None:
+                return
+            if mode == "sdstream" and payload.startswith("DATA:"):
+                b64 = payload[len("DATA:") :].strip()
+                try:
+                    chunk = base64.b64decode(b64)
+                    self._stream_buf.extend(chunk)
+                except Exception:
+                    self._result = {"status": "error", "code": "BASE64_DECODE_FAILED"}
+                    self._mode = None
+                    self._event.set()
+                    return
+                now = time.monotonic()
+                if now - self._last_progress_ts >= 0.15:
+                    self._last_progress_ts = now
+                    self.state.push_event(
+                        {
+                            "type": "fs_progress",
+                            "op": "pull",
+                            "path": self._stream_path,
+                            "done": len(self._stream_buf),
+                            "total": self._stream_expected,
+                        }
+                    )
+                return
+
+            try:
+                obj = json.loads(payload)
+            except json.JSONDecodeError:
+                return
+
+            if mode == "sdstream" and obj.get("command") == "sdstream":
+                st = obj.get("status")
+                if st == "begin":
+                    self._stream_expected = int(obj.get("bytes", 0))
+                    self.state.push_event(
+                        {
+                            "type": "fs_progress",
+                            "op": "pull",
+                            "path": self._stream_path,
+                            "done": 0,
+                            "total": self._stream_expected,
+                        }
+                    )
+                elif st in ("success", "error"):
+                    self._result = obj
+                    self._mode = None
+                    self._event.set()
+            elif mode == "fs" and obj.get("command") == "fs":
+                if not self._expected_action or obj.get("action") == self._expected_action:
+                    self._result = obj
+                    self._mode = None
+                    self._event.set()
+
+    def _call_fs(self, cmd: str, action: str, timeout: float = 6.0) -> dict[str, Any]:
+        if not self.state.connected:
+            return {"ok": False, "code": "DISCONNECTED"}
+        with self._inner_lock:
+            self._event.clear()
+            self._mode = "fs"
+            self._expected_action = action
+            self._result = None
+        self.state.tx_queue.put(cmd)
+        if not self._event.wait(timeout=timeout):
+            with self._inner_lock:
+                self._mode = None
+            return {"ok": False, "code": "TIMEOUT"}
+        with self._inner_lock:
+            return dict(self._result or {"ok": False, "code": "EMPTY_REPLY"})
+
+    def info(self) -> dict[str, Any]:
+        with self._rpc_lock:
+            res = self._call_fs("fs info", "info", timeout=5.0)
+            if "mounted" in res:
+                res["ok"] = bool(res.get("mounted"))
+            return res
+
+    def list_dir(self, dir_path: str = "/") -> dict[str, Any]:
+        norm = "/" + dir_path.strip("/") if dir_path.strip("/") else "/"
+        with self._rpc_lock:
+            res = self._call_fs(f"fs list {norm}", "list", timeout=8.0)
+            if res.get("ok") and isinstance(res.get("entries"), list):
+                res["entries"].sort(key=lambda e: (not bool(e.get("dir")), str(e.get("name", "")).lower()))
+            return res
+
+    def delete_path(self, path: str) -> dict[str, Any]:
+        norm = "/" + path.lstrip("/")
+        if norm == "/" or ".." in norm:
+            return {"ok": False, "code": "INVALID_PATH"}
+        with self._rpc_lock:
+            return self._call_fs(f"fs rm {norm}", "rm", timeout=10.0)
+
+    def format_storage(self) -> dict[str, Any]:
+        with self._rpc_lock:
+            return self._call_fs("fs format", "format", timeout=30.0)
+
+    def set_stream(self, enabled: bool) -> dict[str, Any]:
+        with self._rpc_lock:
+            return self._call_fs(f"fs stream {'on' if enabled else 'off'}", "stream", timeout=5.0)
+
+    def _pull_unlocked(self, device_path: str, save_dir: Path, timeout: float = 240.0) -> dict[str, Any]:
+        if not self.state.connected:
+            return {"ok": False, "code": "DISCONNECTED"}
+        norm = "/" + device_path.lstrip("/")
+        if norm == "/" or ".." in norm:
+            return {"ok": False, "code": "INVALID_PATH"}
+        with self._inner_lock:
+            self._event.clear()
+            self._mode = "sdstream"
+            self._expected_action = ""
+            self._result = None
+            self._stream_buf = bytearray()
+            self._stream_expected = 0
+            self._stream_path = norm
+            self._last_progress_ts = 0.0
+
+        self.state.tx_queue.put(f"sdstream {norm}")
+        if not self._event.wait(timeout=timeout):
+            with self._inner_lock:
+                self._mode = None
+            self.state.push_event({"type": "fs_progress", "op": "done"})
+            return {"ok": False, "code": "TIMEOUT"}
+
+        with self._inner_lock:
+            res = dict(self._result or {})
+            data = bytes(self._stream_buf)
+            self._stream_buf.clear()
+
+        self.state.push_event({"type": "fs_progress", "op": "done"})
+        if res.get("status") != "success":
+            return {"ok": False, "code": res.get("code", "STREAM_FAILED")}
+
+        calc_crc = f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
+        expected_crc = str(res.get("crc32", "")).lower()
+        if expected_crc and calc_crc != expected_crc:
+            return {"ok": False, "code": "CRC_MISMATCH", "expected": expected_crc, "actual": calc_crc}
+
+        rel = norm.lstrip("/").replace("/", "_")
+        fname = sanitize_filename(rel)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        out_path = save_dir / fname
+        out_path.write_bytes(data)
+        self.state.push_event(self.state.status_snapshot())
+        return {
+            "ok": True,
+            "device_path": norm,
+            "filename": out_path.name,
+            "bytes": len(data),
+            "crc32": calc_crc,
+            "download_url": f"/captures/{urllib.parse.quote(out_path.name)}",
+        }
+
+    def pull_file(self, device_path: str) -> dict[str, Any]:
+        with self._rpc_lock:
+            return self._pull_unlocked(device_path, self.state.captures_dir)
+
+    def sync_all(self) -> dict[str, Any]:
+        with self._rpc_lock:
+            files_to_check: list[dict[str, Any]] = []
+            dirs = ["/"]
+            visited: set[str] = set()
+            while dirs:
+                cur = dirs.pop(0)
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                res = self._call_fs(f"fs list {cur}", "list", timeout=8.0)
+                if not res.get("ok"):
+                    return {"ok": False, "code": res.get("code", "LIST_FAILED")}
+                for entry in res.get("entries", []):
+                    epath = str(entry.get("path", ""))
+                    if entry.get("dir"):
+                        if epath not in ("/spiffs", "/SCRIPTS"):
+                            dirs.append(epath)
+                    else:
+                        files_to_check.append(entry)
+
+            pulled = []
+            skipped = []
+            errors = []
+            for entry in files_to_check:
+                epath = str(entry.get("path", ""))
+                esize = int(entry.get("size", 0))
+                rel = epath.lstrip("/").replace("/", "_")
+                fname = sanitize_filename(rel)
+                existing = self.state.captures_dir / fname
+                if existing.is_file() and existing.stat().st_size == esize:
+                    skipped.append(epath)
+                    continue
+                r = self._pull_unlocked(epath, self.state.captures_dir)
+                if r.get("ok"):
+                    pulled.append(r["filename"])
+                else:
+                    errors.append({"path": epath, "code": r.get("code", "ERR")})
+
+            return {
+                "ok": len(errors) == 0,
+                "pulled": pulled,
+                "skipped": skipped,
+                "errors": errors,
+            }
+
+    def upload_file(self, device_path: str, raw_bytes: bytes) -> dict[str, Any]:
+        norm = "/" + device_path.lstrip("/")
+        if norm == "/" or ".." in norm or len(norm) > 56:
+            return {"ok": False, "code": "INVALID_PATH"}
+        with self._rpc_lock:
+            r = self._call_fs(f"fs putbegin {norm} {len(raw_bytes)}", "putbegin", timeout=8.0)
+            if not r.get("ok"):
+                return r
+            chunk_size = 120
+            total = len(raw_bytes)
+            written = 0
+            last_ts = 0.0
+            for off in range(0, total, chunk_size):
+                chunk = raw_bytes[off : off + chunk_size]
+                b64 = base64.b64encode(chunk).decode("ascii")
+                rc = self._call_fs(f"fs putdata {b64}", "putdata", timeout=8.0)
+                if not rc.get("ok"):
+                    self._call_fs("fs putabort", "putabort", timeout=3.0)
+                    self.state.push_event({"type": "fs_progress", "op": "done"})
+                    return rc
+                written += len(chunk)
+                now = time.monotonic()
+                if now - last_ts >= 0.12 or written == total:
+                    last_ts = now
+                    self.state.push_event(
+                        {
+                            "type": "fs_progress",
+                            "op": "upload",
+                            "path": norm,
+                            "done": written,
+                            "total": total,
+                        }
+                    )
+            crc_hex = f"{zlib.crc32(raw_bytes) & 0xFFFFFFFF:08x}"
+            end_res = self._call_fs(f"fs putend {crc_hex}", "putend", timeout=10.0)
+            self.state.push_event({"type": "fs_progress", "op": "done"})
+            return end_res
+
+
 def resolve_serial_port(requested: str) -> Optional[str]:
     ports = list(serial.tools.list_ports.comports())
     if requested.lower() != "auto":
@@ -144,6 +410,7 @@ def serial_worker(state: BridgeState, mock: bool = False) -> None:
         captures_dir=state.captures_dir,
         on_line=on_line,
         on_capture_event=on_capture_event,
+        on_protocol_line=state.fs_client.handle_protocol_line,
     )
 
     if mock:
@@ -261,6 +528,16 @@ def make_http_handler(state: BridgeState):
                 self._send_json({"captures": state.list_captures()})
                 return
 
+            if path == "/api/device/fs/info":
+                self._send_json(state.fs_client.info())
+                return
+
+            if path == "/api/device/fs/list":
+                qs = urllib.parse.parse_qs(parsed.query)
+                dir_path = qs.get("dir", ["/"])[0]
+                self._send_json(state.fs_client.list_dir(dir_path))
+                return
+
             if path.startswith("/captures/"):
                 name = urllib.parse.unquote(path[len("/captures/") :])
                 if "/" in name or "\\" in name or ".." in name:
@@ -278,6 +555,59 @@ def make_http_handler(state: BridgeState):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+                return
+
+            self.send_error(404, "Not found")
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0 or length > 8 * 1024 * 1024:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except Exception:
+                return {}
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            body = self._read_json_body()
+
+            if path == "/api/device/fs/pull":
+                dev_path = str(body.get("path", "")).strip()
+                self._send_json(state.fs_client.pull_file(dev_path))
+                return
+
+            if path == "/api/device/fs/sync":
+                self._send_json(state.fs_client.sync_all())
+                return
+
+            if path == "/api/device/fs/delete":
+                dev_path = str(body.get("path", "")).strip()
+                self._send_json(state.fs_client.delete_path(dev_path))
+                return
+
+            if path == "/api/device/fs/format":
+                if not body.get("confirm"):
+                    self._send_json({"ok": False, "code": "CONFIRM_REQUIRED"}, status=400)
+                    return
+                self._send_json(state.fs_client.format_storage())
+                return
+
+            if path == "/api/device/fs/stream":
+                self._send_json(state.fs_client.set_stream(bool(body.get("enabled"))))
+                return
+
+            if path == "/api/device/fs/upload":
+                dev_path = str(body.get("path", "")).strip()
+                data_b64 = str(body.get("data_b64", "")).strip()
+                try:
+                    raw_bytes = base64.b64decode(data_b64)
+                except Exception:
+                    self._send_json({"ok": False, "code": "BAD_BASE64"}, status=400)
+                    return
+                self._send_json(state.fs_client.upload_file(dev_path, raw_bytes))
                 return
 
             self.send_error(404, "Not found")

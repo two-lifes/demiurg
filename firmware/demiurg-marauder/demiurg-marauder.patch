@@ -50,10 +50,31 @@ index 0000000..8a8aab4
 +#define SPI_READ_FREQUENCY   16000000
 +#define SPI_TOUCH_FREQUENCY   500000
 diff --git a/esp32_marauder/Buffer.cpp b/esp32_marauder/Buffer.cpp
-index d219a67..b920914 100644
+index d219a67..aaf43aa 100644
 --- a/esp32_marauder/Buffer.cpp
 +++ b/esp32_marauder/Buffer.cpp
-@@ -61,17 +61,32 @@ void Buffer::setDirectory(const char* path) {
+@@ -1,6 +1,10 @@
+ #include "Buffer.h"
+ #include "PcapHeader.h"
+ #include "lang_var.h"
++#ifdef DEMIURG_INTERNAL_FS
++  #include "SDInterface.h"
++  extern SDInterface sd_obj;
++#endif
+ 
+ Buffer::Buffer(){
+   bufA = (uint8_t*)malloc(BUF_SIZE);
+@@ -33,6 +37,9 @@ void Buffer::createFile(const char* name, bool is_pcap, bool is_gpx){
+   
+   file = fs->open(fileName, FILE_WRITE);
+   file.close();
++  #ifdef DEMIURG_INTERNAL_FS
++    sd_obj.notifyWrite();
++  #endif
+ }
+ 
+ void Buffer::open(bool is_pcap){
+@@ -61,17 +68,42 @@ void Buffer::setDirectory(const char* path) {
  void Buffer::openFile(const char* file_name, fs::FS* fs, bool serial, bool is_pcap, bool is_gpx) {
    bool save_pcap = settings_obj.loadSetting<bool>("SavePCAP");
    if (!save_pcap) {
@@ -70,23 +91,73 @@ index d219a67..b920914 100644
 +  }
    this->fs = fs;
    this->serial = serial;
++  #ifdef DEMIURG_INTERNAL_FS
++    if (this->fs && !sd_obj.hasFreeSpace()) {
++      Serial.println(F("[STORAGE] Low space (<512 KB) — flash recording skipped"));
++      this->fs = NULL;
++    }
++  #endif
    if (this->fs) {
      createFile(file_name, is_pcap, is_gpx);
    }
    if (this->fs || this->serial) {
 +    #ifdef DEMIURG_AUTO_SERIAL_STREAM
-+      if (this->serial && !this->fs) {
++      if (this->serial) {
 +        const char* ext = is_pcap ? ".pcap" : (is_gpx ? ".gpx" : ".log");
-+        this->fileName = String("/") + String(file_name) + ext;
++        if (!this->fs) {
++          this->fileName = String("/") + String(file_name) + ext;
++        }
++        String base = this->fileName;
++        int slash = base.lastIndexOf('/');
++        if (slash >= 0) base = base.substring(slash + 1);
 +        Serial.print("\n[BUF/FILE]");
-+        Serial.print(file_name);
-+        Serial.println(ext);
++        Serial.println(base);
 +      }
 +    #endif
      open(is_pcap);
    } else {
      writing = false;
-@@ -266,3 +281,17 @@ void Buffer::save() {
+@@ -249,13 +281,38 @@ void Buffer::save() {
+       portEXIT_CRITICAL(&bufferMux);
+       break;
+     }
++    if (this->fs) {
++      #ifdef DEMIURG_INTERNAL_FS
++        if (!sd_obj.hasFreeSpace()) {
++          Serial.println(F("[STORAGE] Low space (<512 KB) — flash recording paused"));
++          this->fs = NULL;
++          if (output) {
++            output.close();
++          }
++          if (!this->serial) {
++            portENTER_CRITICAL(&bufferMux);
++            writing = false;
++            bufSizeA = 0;
++            bufSizeB = 0;
++            saving = false;
++            portEXIT_CRITICAL(&bufferMux);
++            break;
++          }
++        }
++      #endif
++    }
+     if (this->fs) {
+       if (!fileOpenAttempted) {
+         output = fs->open(fileName, FILE_APPEND);
+         fileOpenAttempted = true;
+         if (!output) Serial.println(text02+fileName+"'");
+       }
+-      if (output) output.write(data, len);
++      if (output) {
++        output.write(data, len);
++        #ifdef DEMIURG_INTERNAL_FS
++          sd_obj.notifyWrite();
++        #endif
++      }
+     }
+ 
+     portENTER_CRITICAL(&bufferMux);
+@@ -266,3 +323,17 @@ void Buffer::save() {
    }
    if (output) output.close();
  }
@@ -117,7 +188,7 @@ index 7b06b4e..3001c73 100644
      void setDirectory(const char* path);
    private:
 diff --git a/esp32_marauder/CommandLine.cpp b/esp32_marauder/CommandLine.cpp
-index 971c6dd..f9dc8e6 100644
+index 971c6dd..567ccbb 100644
 --- a/esp32_marauder/CommandLine.cpp
 +++ b/esp32_marauder/CommandLine.cpp
 @@ -1,6 +1,9 @@
@@ -130,7 +201,335 @@ index 971c6dd..f9dc8e6 100644
  
  // GCOVR_EXCL_START -- serial protocol output depends on Arduino Serial.
  namespace {
-@@ -839,6 +842,40 @@ void CommandLine::runCommand(String input) {
+@@ -47,6 +50,43 @@ namespace {
+       return "BACKUP_NOT_FOUND";
+     return fallback;
+   }
++
++  #ifdef DEMIURG_INTERNAL_FS
++    void printJsonEscaped(const String& s) {
++      Serial.print('"');
++      for (size_t i = 0; i < s.length(); i++) {
++        char c = s.charAt(i);
++        if (c == '"' || c == '\\') {
++          Serial.print('\\');
++          Serial.print(c);
++        } else if ((uint8_t)c >= 0x20) {
++          Serial.print(c);
++        }
++      }
++      Serial.print('"');
++    }
++
++    File fs_put_file;
++    String fs_put_target = "";
++    String fs_put_temp = "";
++    size_t fs_put_expected = 0;
++    size_t fs_put_written = 0;
++    uint32_t fs_put_crc = 0;
++    bool fs_put_active = false;
++
++    void abortFsPut() {
++      if (fs_put_file) fs_put_file.close();
++      if (fs_put_active && fs_put_temp.length() > 0) {
++        MARAUDER_FS.remove(fs_put_temp);
++      }
++      fs_put_active = false;
++      fs_put_target = "";
++      fs_put_temp = "";
++      fs_put_expected = 0;
++      fs_put_written = 0;
++      fs_put_crc = 0;
++    }
++  #endif
+ }
+ // GCOVR_EXCL_STOP
+ 
+@@ -287,6 +327,9 @@ void CommandLine::runCommand(String input) {
+     #ifdef HAS_SD
+       Serial.println(HELP_SD_STREAM_CMD);
+     #endif
++    #ifdef DEMIURG_INTERNAL_FS
++      Serial.println(HELP_FS_CMD);
++    #endif
+     // GCOVR_EXCL_START -- hardware-only command help entry.
+     Serial.println(HELP_PROTOCOL_INFO_CMD);
+     #ifdef HAS_SD
+@@ -593,12 +636,22 @@ void CommandLine::runCommand(String input) {
+         static_cast<unsigned int>(expected_size)
+       );
+ 
++      uint32_t last_sd_icon_ms = 0;
+       while (input.available()) {
+         const int bytes_read = input.read(raw, sizeof(raw));
+         if (bytes_read <= 0) {
+           success = false;
+           break;
+         }
++        #ifdef DEMIURG_INTERNAL_FS
++          sd_obj.notifyRead();
++          #ifdef HAS_SCREEN
++            if (millis() - last_sd_icon_ms >= 150) {
++              last_sd_icon_ms = millis();
++              menu_function_obj.updateStatusBar();
++            }
++          #endif
++        #endif
+         size_t encoded_size = 0;
+         const int result = mbedtls_base64_encode(
+           encoded, sizeof(encoded), &encoded_size, raw, bytes_read);
+@@ -634,6 +687,250 @@ void CommandLine::runCommand(String input) {
+       Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"SD_NOT_SUPPORTED\"}"));
+     #endif
+   }
++  #ifdef DEMIURG_INTERNAL_FS
++  else if (cmd_args.get(0) == FS_CMD) {
++    String sub = cmd_args.size() > 1 ? cmd_args.get(1) : "info";
++    sub.toLowerCase();
++
++    if (sub == "info") {
++      Serial.printf(
++        "@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"info\","
++        "\"mounted\":%s,\"total\":%u,\"used\":%u,\"free\":%u,\"reserve\":%u,\"stream\":%s}\n",
++        sd_obj.supported ? "true" : "false",
++        static_cast<unsigned int>(sd_obj.totalBytes()),
++        static_cast<unsigned int>(sd_obj.usedBytes()),
++        static_cast<unsigned int>(sd_obj.freeBytes()),
++        static_cast<unsigned int>(DEMIURG_FS_MIN_FREE_BYTES),
++        wifi_scan_obj.save_serial ? "true" : "false"
++      );
++    }
++    else if (sub == "list") {
++      if (!sd_obj.supported) {
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"list\",\"ok\":false,\"code\":\"FS_NOT_READY\"}"));
++        return;
++      }
++      String dirPath = cmd_args.size() > 2 ? cmd_args.get(2) : "/";
++      if (!dirPath.startsWith("/")) dirPath = "/" + dirPath;
++      while (dirPath.length() > 1 && dirPath.endsWith("/")) dirPath.remove(dirPath.length() - 1);
++
++      sd_obj.notifyRead();
++      #ifdef HAS_SCREEN
++        menu_function_obj.updateStatusBar();
++      #endif
++      File dir = MARAUDER_FS.open(dirPath);
++      if (!dir || !dir.isDirectory()) {
++        if (dir) dir.close();
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"list\",\"ok\":false,\"code\":\"DIR_NOT_FOUND\"}"));
++        return;
++      }
++
++      Serial.print(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"list\",\"ok\":true,\"dir\":"));
++      printJsonEscaped(dirPath);
++      Serial.print(F(",\"entries\":["));
++      bool first = true;
++      File entry = dir.openNextFile();
++      while (entry) {
++        String epath = entry.path();
++        if (!epath.startsWith("/")) epath = "/" + epath;
++        String ename = epath;
++        int slash = ename.lastIndexOf('/');
++        if (slash >= 0) ename = ename.substring(slash + 1);
++        const bool isDir = entry.isDirectory();
++        const size_t esize = isDir ? 0 : entry.size();
++        entry.close();
++
++        if (!ename.endsWith(".part")) {
++          if (!first) Serial.print(',');
++          first = false;
++          Serial.print(F("{\"name\":"));
++          printJsonEscaped(ename);
++          Serial.print(F(",\"path\":"));
++          printJsonEscaped(epath);
++          Serial.printf(",\"size\":%u,\"dir\":%s}", static_cast<unsigned int>(esize), isDir ? "true" : "false");
++        }
++        entry = dir.openNextFile();
++      }
++      dir.close();
++      Serial.println(F("]}"));
++    }
++    else if (sub == "rm") {
++      if (!sd_obj.supported || cmd_args.size() < 3) {
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"rm\",\"ok\":false,\"code\":\"INVALID_ARGS\"}"));
++        return;
++      }
++      String path = cmd_args.get(2);
++      if (!path.startsWith("/")) path = "/" + path;
++      if (path == "/" || path.indexOf("..") >= 0) {
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"rm\",\"ok\":false,\"code\":\"INVALID_PATH\"}"));
++        return;
++      }
++      const bool ok = sd_obj.removePathRecursive(path);
++      if (ok) {
++        sd_obj.notifyWrite();
++        #ifdef HAS_SCREEN
++          menu_function_obj.updateStatusBar();
++        #endif
++      }
++      Serial.print(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"rm\",\"ok\":"));
++      Serial.print(ok ? F("true") : F("false"));
++      Serial.print(F(",\"path\":"));
++      printJsonEscaped(path);
++      Serial.println('}');
++    }
++    else if (sub == "format") {
++      if (wifi_scan_obj.scanning()) {
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"format\",\"ok\":false,\"code\":\"BUSY\"}"));
++        return;
++      }
++      abortFsPut();
++      const bool ok = sd_obj.formatStorage();
++      #ifdef HAS_SCREEN
++        menu_function_obj.updateStatusBar();
++      #endif
++      Serial.printf(
++        "@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"format\",\"ok\":%s,"
++        "\"total\":%u,\"used\":%u,\"free\":%u}\n",
++        ok ? "true" : "false",
++        static_cast<unsigned int>(sd_obj.totalBytes()),
++        static_cast<unsigned int>(sd_obj.usedBytes()),
++        static_cast<unsigned int>(sd_obj.freeBytes())
++      );
++    }
++    else if (sub == "stream") {
++      if (cmd_args.size() >= 3) {
++        String arg = cmd_args.get(2);
++        arg.toLowerCase();
++        if (arg == "on" || arg == "1" || arg == "true") wifi_scan_obj.save_serial = true;
++        else if (arg == "off" || arg == "0" || arg == "false") wifi_scan_obj.save_serial = false;
++      }
++      Serial.printf(
++        "@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"stream\",\"ok\":true,\"stream\":%s}\n",
++        wifi_scan_obj.save_serial ? "true" : "false"
++      );
++    }
++    else if (sub == "putbegin") {
++      abortFsPut();
++      if (wifi_scan_obj.scanning()) {
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putbegin\",\"ok\":false,\"code\":\"BUSY\"}"));
++        return;
++      }
++      if (!sd_obj.supported || cmd_args.size() < 4) {
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putbegin\",\"ok\":false,\"code\":\"INVALID_ARGS\"}"));
++        return;
++      }
++      String path = cmd_args.get(2);
++      if (!path.startsWith("/")) path = "/" + path;
++      if (path == "/" || path.indexOf("..") >= 0 || path.length() > 56) {
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putbegin\",\"ok\":false,\"code\":\"INVALID_PATH\"}"));
++        return;
++      }
++      const size_t expected = static_cast<size_t>(strtoul(cmd_args.get(3).c_str(), nullptr, 10));
++      if (sd_obj.freeBytes() <= expected + DEMIURG_FS_MIN_FREE_BYTES) {
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putbegin\",\"ok\":false,\"code\":\"NO_SPACE\"}"));
++        return;
++      }
++      fs_put_target = path;
++      fs_put_temp = path + ".part";
++      MARAUDER_FS.remove(fs_put_temp);
++      fs_put_file = MARAUDER_FS.open(fs_put_temp, FILE_WRITE);
++      if (!fs_put_file) {
++        abortFsPut();
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putbegin\",\"ok\":false,\"code\":\"OPEN_FAILED\"}"));
++        return;
++      }
++      fs_put_expected = expected;
++      fs_put_written = 0;
++      fs_put_crc = marauder::kSdStreamCrc32Initial;
++      fs_put_active = true;
++      sd_obj.notifyWrite();
++      #ifdef HAS_SCREEN
++        menu_function_obj.updateStatusBar();
++      #endif
++      Serial.print(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putbegin\",\"ok\":true,\"path\":"));
++      printJsonEscaped(path);
++      Serial.println('}');
++    }
++    else if (sub == "putdata") {
++      if (!fs_put_active || !fs_put_file || cmd_args.size() < 3) {
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putdata\",\"ok\":false,\"code\":\"NO_SESSION\"}"));
++        return;
++      }
++      const String b64 = cmd_args.get(2);
++      uint8_t decoded[256];
++      size_t out_len = 0;
++      const int rc = mbedtls_base64_decode(
++        decoded, sizeof(decoded), &out_len,
++        reinterpret_cast<const unsigned char*>(b64.c_str()), b64.length()
++      );
++      if (rc != 0 || (out_len > 0 && fs_put_file.write(decoded, out_len) != out_len)) {
++        abortFsPut();
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putdata\",\"ok\":false,\"code\":\"WRITE_FAILED\"}"));
++        return;
++      }
++      fs_put_crc = marauder::sdStreamCrc32Update(fs_put_crc, decoded, out_len);
++      fs_put_written += out_len;
++      sd_obj.notifyWrite();
++      #ifdef HAS_SCREEN
++        menu_function_obj.updateStatusBar();
++      #endif
++      Serial.printf(
++        "@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putdata\",\"ok\":true,\"written\":%u}\n",
++        static_cast<unsigned int>(fs_put_written)
++      );
++    }
++    else if (sub == "putend") {
++      if (!fs_put_active || !fs_put_file) {
++        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putend\",\"ok\":false,\"code\":\"NO_SESSION\"}"));
++        return;
++      }
++      fs_put_file.close();
++      const uint32_t final_crc = marauder::sdStreamCrc32Finish(fs_put_crc);
++      char crc_hex[16];
++      snprintf(crc_hex, sizeof(crc_hex), "%08x", static_cast<unsigned int>(final_crc));
++      String expected_crc = cmd_args.size() >= 3 ? cmd_args.get(2) : "";
++      expected_crc.toLowerCase();
++
++      if (fs_put_written != fs_put_expected ||
++          (expected_crc.length() > 0 && expected_crc != String(crc_hex))) {
++        abortFsPut();
++        Serial.printf(
++          "@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putend\",\"ok\":false,"
++          "\"code\":\"CRC_MISMATCH\",\"crc32\":\"%s\"}\n", crc_hex
++        );
++        return;
++      }
++
++      if (MARAUDER_FS.exists(fs_put_target)) {
++        MARAUDER_FS.remove(fs_put_target);
++      }
++      const bool renamed = MARAUDER_FS.rename(fs_put_temp, fs_put_target);
++      String done_path = fs_put_target;
++      size_t done_bytes = fs_put_written;
++      if (!renamed) {
++        MARAUDER_FS.remove(fs_put_temp);
++      }
++      fs_put_active = false;
++      fs_put_target = "";
++      fs_put_temp = "";
++      sd_obj.notifyWrite();
++      #ifdef HAS_SCREEN
++        menu_function_obj.updateStatusBar();
++      #endif
++      Serial.print(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putend\",\"ok\":"));
++      Serial.print(renamed ? F("true") : F("false"));
++      Serial.print(F(",\"path\":"));
++      printJsonEscaped(done_path);
++      Serial.printf(",\"bytes\":%u,\"crc32\":\"%s\"}\n", static_cast<unsigned int>(done_bytes), crc_hex);
++    }
++    else if (sub == "putabort") {
++      abortFsPut();
++      Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"fs\",\"action\":\"putabort\",\"ok\":true}"));
++    }
++    else {
++      Serial.println(F("Usage: fs info|list [dir]|rm <path>|format|stream <on|off>"));
++    }
++  }
++  #endif
+   // GCOVR_EXCL_START -- requires mounted SPIFFS and SD filesystems.
+   else if (cmd_args.get(0) == PROTOCOL_INFO_CMD) {
+     int machine_arg = this->argSearch(&cmd_args, "--machine");
+@@ -839,6 +1136,40 @@ void CommandLine::runCommand(String input) {
    else if (cmd_args.get(0) == REBOOT_CMD)
      ESP.restart();
  
@@ -171,6 +570,92 @@ index 971c6dd..f9dc8e6 100644
    //// WiFi/Bluetooth Scan/Attack commands
    if (!wifi_scan_obj.scanning()) {
      // Dump pcap/log to serial too, valid for all scan/attack commands
+diff --git a/esp32_marauder/CommandLine.h b/esp32_marauder/CommandLine.h
+index bb45495..f6a25a7 100644
+--- a/esp32_marauder/CommandLine.h
++++ b/esp32_marauder/CommandLine.h
+@@ -65,6 +65,9 @@ const char PROGMEM SETTINGS_CMD[] = "settings";
+ const char PROGMEM GEOFENCE_CMD[] = "geofence";
+ const char PROGMEM LS_CMD[] = "ls";
+ const char PROGMEM SD_STREAM_CMD[] = "sdstream";
++#ifdef DEMIURG_INTERNAL_FS
++  const char PROGMEM FS_CMD[] = "fs";
++#endif
+ const char PROGMEM PROTOCOL_INFO_CMD[] = "protocolinfo";
+ const char PROGMEM BACKUP_SPIFFS_CMD[] = "backupspiffs";
+ const char PROGMEM BACKUP_STATUS_CMD[] = "backupstatus";
+@@ -151,6 +154,9 @@ const char PROGMEM HELP_UPDATE_CMD_A[] = "update -s/-w";
+ const char PROGMEM HELP_SETTINGS_CMD[] = "settings [-s <setting> enable/disable>]/[-r]";
+ const char PROGMEM HELP_LS_CMD[] = "ls <directory>";
+ const char PROGMEM HELP_SD_STREAM_CMD[] = "sdstream <file> - stream an SD file as framed base64";
++#ifdef DEMIURG_INTERNAL_FS
++  const char PROGMEM HELP_FS_CMD[] = "fs info|list [dir]|rm <path>|format|stream <on|off>";
++#endif
+ const char PROGMEM HELP_PROTOCOL_INFO_CMD[] = "protocolinfo [--machine <transaction-id>]";
+ const char PROGMEM HELP_BACKUP_SPIFFS_CMD[] = "backupspiffs [--machine <transaction-id>] - copy SPIFFS to /spiffs on SD";
+ const char PROGMEM HELP_BACKUP_STATUS_CMD[] = "backupstatus [--machine <transaction-id>] - inspect /spiffs on SD";
+diff --git a/esp32_marauder/CsiMotionMonitor.cpp b/esp32_marauder/CsiMotionMonitor.cpp
+index af0419e..6de3384 100644
+--- a/esp32_marauder/CsiMotionMonitor.cpp
++++ b/esp32_marauder/CsiMotionMonitor.cpp
+@@ -269,7 +269,10 @@ void CsiMotionMonitor::drawGraph() {
+   #if !defined(HAS_SCREEN)
+     return;
+   #else
+-  #if SCREEN_HEIGHT <= 160
++  #if defined(DEMIURG_MARAUDER_OVERRIDE)
++    const int graph_y = 148;
++    const int graph_h = 100;
++  #elif SCREEN_HEIGHT <= 160
+     const int graph_y = STATUS_BAR_WIDTH + 62;
+     const int graph_h = SCREEN_HEIGHT - graph_y;
+   #else
+@@ -335,6 +338,45 @@ void CsiMotionMonitor::draw(uint32_t now_ms) {
+   display_obj.tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+   display_obj.tft.setCursor(2, title_y + 50);
+   display_obj.tft.print("Up=Cal C=Stop");
++  #elif defined(DEMIURG_MARAUDER_OVERRIDE)
++  const int title_y = 54;
++  const int graph_y = 148;
++  auto& t = display_obj.tft;
++  t.setFreeFont(NULL);
++  t.setTextSize(1);
++  t.setTextWrap(false);
++  t.fillRect(0, 52, SCREEN_WIDTH, graph_y - 52, TFT_BLACK);
++  t.setTextColor(TFT_WHITE, TFT_BLACK);
++  t.setCursor(8, title_y);
++  const String display_target = csiScreenName(target_name_);
++  t.printf("AP: %.17s CH:%u", display_target.c_str(), channel_);
++  t.setCursor(8, title_y + 14);
++  t.setTextColor(TFT_CYAN, TFT_BLACK);
++  t.printf("RATE: %u/s   DROP: %lu", samples_per_second_, static_cast<unsigned long>(dropped_));
++  t.setCursor(8, title_y + 28);
++  t.setTextColor(TFT_WHITE, TFT_BLACK);
++  t.printf("MOTION: %u   REL: %u%%", motion_score_, reliability_);
++  t.setCursor(8, title_y + 42);
++  t.setTextColor(0x8410, TFT_BLACK);
++  t.printf("AMP:%u  PHS:%u  CORR:%u", amplitude_score_, phase_score_, correlation_score_);
++  t.setCursor(8, title_y + 58);
++  const uint16_t st_col = (state_ == CsiMotionModel::State::MOTION) ? TFT_RED :
++                          (state_ == CsiMotionModel::State::POSSIBLE_MOTION) ? 0xFD20 :
++                          (state_ == CsiMotionModel::State::STILL) ? TFT_GREEN : TFT_YELLOW;
++  t.setTextColor(st_col, TFT_BLACK);
++  if (now_ms - started_ms_ < 30000) {
++    t.printf("STATE: CALIBRATING %u%% (STILL)",
++             static_cast<unsigned>((now_ms - started_ms_) * 100U / 30000U));
++  } else {
++    t.printf("STATE: %s", stateLabel());
++  }
++  t.drawFastHLine(0, 252, SCREEN_WIDTH, 0x3186);
++  t.fillRect(0, 253, SCREEN_WIDTH, 12, TFT_BLACK);
++  t.setTextColor(0x8410, TFT_BLACK);
++  t.setCursor(6, 255);
++  t.print(F("BACK:EXIT"));
++  t.setCursor(148, 255);
++  t.print(F("ENT:RECALIB"));
+   #else
+   const int content_height = SCREEN_HEIGHT - STATUS_BAR_WIDTH;
+   const int graph_y = STATUS_BAR_WIDTH + content_height / 2;
 diff --git a/esp32_marauder/DemiurgBootAnim.h b/esp32_marauder/DemiurgBootAnim.h
 new file mode 100644
 index 0000000..08702cf
@@ -8793,7 +9278,7 @@ index 0000000..097c0d9
 +
 +#endif // DEMIURG_MARAUDER_OVERRIDE
 diff --git a/esp32_marauder/Display.cpp b/esp32_marauder/Display.cpp
-index ef4eee8..978a4f9 100644
+index ef4eee8..d5acfa4 100644
 --- a/esp32_marauder/Display.cpp
 +++ b/esp32_marauder/Display.cpp
 @@ -2,6 +2,10 @@
@@ -9003,7 +9488,43 @@ index ef4eee8..978a4f9 100644
    const int16_t width = tft.width();
    const int16_t height = tft.height();
    #ifdef MARAUDER_POOM
-@@ -843,6 +1002,63 @@ void Display::updateBanner(String msg)
+@@ -789,7 +948,22 @@ void Display::displayBuffer(bool do_clear)
+ 
+         screen_buffer->add(display_buffer->shift());
+ 
+-        for (int i = 0; i < this->screen_buffer->size(); i++) {
++        #ifdef DEMIURG_MARAUDER_OVERRIDE
++          if (this->demiurg_sniffer_waiting) {
++            this->demiurg_sniffer_waiting = false;
++            tft.fillRect(0, 76, SCREEN_WIDTH, 175, TFT_BLACK);
++          }
++          tft.setFreeFont(NULL);
++          tft.setTextSize(1);
++          tft.setTextWrap(false);
++          for (int i = 0; i < this->screen_buffer->size() && i < MAX_SCREEN_BUFFER; i++) {
++            const int16_t ry = 78 + (i * 12);
++            tft.fillRect(0, ry, SCREEN_WIDTH, 11, TFT_BLACK);
++            tft.setCursor(4, ry);
++            this->processAndPrintString(tft, this->screen_buffer->get(i));
++          }
++        #else
++          for (int i = 0; i < this->screen_buffer->size(); i++) {
+ 		  #ifdef MARAUDER_POOM
+ 			tft.setCursor(xPos, STATUS_BAR_WIDTH + (i * TEXT_HEIGHT));
+ 		  #elif defined(MARAUDER_PANCAKE)
+@@ -802,8 +976,9 @@ void Display::displayBuffer(bool do_clear)
+ 			#endif
+ 		  #endif
+ 
+-          this->processAndPrintString(tft, this->screen_buffer->get(i));
+-        }
++            this->processAndPrintString(tft, this->screen_buffer->get(i));
++          }
++        #endif
+       //#endif
+ 
+       print_count--;
+@@ -843,6 +1018,63 @@ void Display::updateBanner(String msg)
  
  void Display::buildBanner(String msg, int xpos)
  {
@@ -9068,10 +9589,20 @@ index ef4eee8..978a4f9 100644
  
    #if defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
 diff --git a/esp32_marauder/Display.h b/esp32_marauder/Display.h
-index 5e4d853..b67c74d 100644
+index 5e4d853..857b75a 100644
 --- a/esp32_marauder/Display.h
 +++ b/esp32_marauder/Display.h
-@@ -184,6 +184,9 @@ class Display
+@@ -126,6 +126,9 @@ class Display
+     bool draw_tft = false;
+     bool exit_draw = false;
+     bool headless_mode = false;
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      bool demiurg_sniffer_waiting = false;
++    #endif
+     marauder::QueueBackpressureState display_queue_pressure{
+         DISPLAY_BUFFER_LIMIT};
+ 
+@@ -184,6 +187,9 @@ class Display
      void twoPartDisplay(String center_text);
      void updateBanner(String msg);
      void setCalData(bool landscape = false);
@@ -9453,7 +9984,7 @@ index 4003e9b..ba95853 100644
      type_t type_flag = GPSTYPE_NATIVE;
  
 diff --git a/esp32_marauder/MenuFunctions.cpp b/esp32_marauder/MenuFunctions.cpp
-index 8b9bfe8..0bf477a 100644
+index 8b9bfe8..4917b37 100644
 --- a/esp32_marauder/MenuFunctions.cpp
 +++ b/esp32_marauder/MenuFunctions.cpp
 @@ -7,6 +7,9 @@
@@ -9466,7 +9997,7 @@ index 8b9bfe8..0bf477a 100644
  
  #ifdef HAS_SCREEN
  
-@@ -172,6 +175,214 @@ void MenuFunctions::updateMenuMarquee(uint32_t current_time) {
+@@ -172,6 +175,298 @@ void MenuFunctions::updateMenuMarquee(uint32_t current_time) {
    );
  }
  
@@ -9494,10 +10025,47 @@ index 8b9bfe8..0bf477a 100644
 +  t.drawPixel(x + 2, y + 11, fg);
 +}
 +
++void drawDemiurgMicroSdIcon(int16_t x, int16_t y, uint16_t fg) {
++  auto& t = display_obj.tft;
++  // 9x11 microSD card silhouette with top-right bevel, right side notch, and 3 contact slits
++  t.fillRect(x, y, 6, 1, fg);
++  t.fillRect(x, y + 1, 7, 1, fg);
++  t.fillRect(x, y + 2, 9, 2, fg);
++  t.fillRect(x, y + 4, 8, 2, fg); // side notch
++  t.fillRect(x, y + 6, 9, 5, fg);
++  // 3 vertical contact cutouts near top
++  t.drawFastVLine(x + 1, y + 1, 3, TFT_BLACK);
++  t.drawFastVLine(x + 3, y + 1, 3, TFT_BLACK);
++  t.drawFastVLine(x + 5, y + 1, 3, TFT_BLACK);
++}
++
++void drawDemiurgWifiIcon(int16_t cx, int16_t y, uint16_t fg) {
++  auto& t = display_obj.tft;
++  // Outer arc (11 px wide)
++  t.drawFastHLine(cx - 2, y, 5, fg);
++  t.drawFastHLine(cx - 4, y + 1, 2, fg);
++  t.drawFastHLine(cx + 3, y + 1, 2, fg);
++  t.drawPixel(cx - 5, y + 2, fg);
++  t.drawPixel(cx + 5, y + 2, fg);
++  // Middle arc (7 px wide)
++  t.drawFastHLine(cx - 2, y + 3, 5, fg);
++  t.drawPixel(cx - 3, y + 4, fg);
++  t.drawPixel(cx + 3, y + 4, fg);
++  // Inner arc (3 px wide)
++  t.drawFastHLine(cx - 1, y + 6, 3, fg);
++  // Center dot (3x3 diamond, bottom at y + 10)
++  t.drawPixel(cx, y + 8, fg);
++  t.drawFastHLine(cx - 1, y + 9, 3, fg);
++  t.drawPixel(cx, y + 10, fg);
++}
++
 +void drawDemiurgHeader(bool force_redraw) {
 +  static int last_used = -1;
 +  static int last_vis = -1;
 +  static int last_fix = -1;
++  static int last_wifi_ok = -1;
++  static int last_wifi_bars = -1;
++  static int last_sd_act = -1;
 +
 +  int used = 0;
 +  int vis = 0;
@@ -9508,17 +10076,47 @@ index 8b9bfe8..0bf477a 100644
 +    has_fix = gps_obj.getFixStatus();
 +  #endif
 +
-+  if (!force_redraw && used == last_used && vis == last_vis && (int)has_fix == last_fix) {
++  int sd_act = 0;
++  #ifdef DEMIURG_INTERNAL_FS
++    sd_act = sd_obj.getActivityState();
++  #endif
++
++  const bool wifi_ok = (WiFi.status() == WL_CONNECTED);
++  int wifi_bars = 0;
++  if (wifi_ok) {
++    const int32_t rssi = WiFi.RSSI();
++    if (rssi == 0) {
++      wifi_bars = (last_wifi_bars > 0) ? last_wifi_bars : 1;
++    } else if (last_wifi_bars == 3) {
++      wifi_bars = (rssi >= -65) ? 3 : ((rssi >= -78) ? 2 : 1);
++    } else if (last_wifi_bars == 2) {
++      wifi_bars = (rssi >= -61) ? 3 : ((rssi >= -78) ? 2 : 1);
++    } else {
++      wifi_bars = (rssi >= -62) ? 3 : ((rssi >= -75) ? 2 : 1);
++    }
++  }
++
++  if (!force_redraw &&
++      used == last_used &&
++      vis == last_vis &&
++      (int)has_fix == last_fix &&
++      (int)wifi_ok == last_wifi_ok &&
++      wifi_bars == last_wifi_bars &&
++      sd_act == last_sd_act) {
 +    return;
 +  }
 +  last_used = used;
 +  last_vis = vis;
 +  last_fix = (int)has_fix;
++  last_wifi_ok = (int)wifi_ok;
++  last_wifi_bars = wifi_bars;
++  last_sd_act = sd_act;
 +
 +  auto& t = display_obj.tft;
 +  t.fillRect(0, 0, SCREEN_WIDTH, STATUS_BAR_WIDTH, TFT_BLACK);
 +  t.drawFastHLine(0, STATUS_BAR_WIDTH - 1, SCREEN_WIDTH, 0x4228);
 +
++  // Left: GPS satellites (used/visible)
 +  const uint16_t sat_col = has_fix ? TFT_GREEN : (vis > 0 ? 0xFD20 : 0x52AA);
 +  const uint16_t txt_col = (has_fix || vis > 0) ? 0xDEFB : 0x8410;
 +
@@ -9530,6 +10128,23 @@ index 8b9bfe8..0bf477a 100644
 +  t.setTextSize(1);
 +  t.setTextColor(txt_col, TFT_BLACK);
 +  t.drawString(buf, 26, 6, 1);
++
++  // Right-center: microSD activity icon (RED=write, GREEN=read, hidden when idle)
++  if (sd_act == 2) {
++    drawDemiurgMicroSdIcon(184, 4, TFT_RED);
++  } else if (sd_act == 1) {
++    drawDemiurgMicroSdIcon(184, 4, TFT_GREEN);
++  }
++
++  // Right: Join Wi-Fi status icon + 3 phone-style signal bars
++  const uint16_t wifi_col = wifi_ok ? TFT_CYAN : 0x52AA;
++  const uint16_t bar_off  = 0x3186;
++  const uint16_t bar_on   = (wifi_bars >= 3) ? TFT_GREEN : ((wifi_bars == 2) ? TFT_CYAN : 0xFD20);
++
++  drawDemiurgWifiIcon(206, 4, wifi_col);
++  t.fillRect(218, 11, 3, 4,  (wifi_ok && wifi_bars >= 1) ? bar_on : bar_off);
++  t.fillRect(223,  8, 3, 7,  (wifi_ok && wifi_bars >= 2) ? bar_on : bar_off);
++  t.fillRect(228,  4, 3, 11, (wifi_ok && wifi_bars >= 3) ? bar_on : bar_off);
 +}
 +
 +void drawDemiurgIcon(int16_t row_cy, int icon, uint16_t fg, uint16_t bg) {
@@ -9681,7 +10296,7 @@ index 8b9bfe8..0bf477a 100644
  void MenuFunctions::buttonNotSelected(int b, int x) {
    if (x == -1)
      x = b;
-@@ -190,14 +401,19 @@ void MenuFunctions::buttonNotSelected(int b, int x) {
+@@ -190,14 +485,19 @@ void MenuFunctions::buttonNotSelected(int b, int x) {
      display_obj.tft.setFreeFont(MENU_FONT);
      display_obj.key[b].initButton(&display_obj.tft, KEY_X, KEY_Y + b * (KEY_H + KEY_SPACING_Y), KEY_W, KEY_H, TFT_BLACK, TFT_BLACK, color, (char*)"", KEY_TEXTSIZE);
      display_obj.key[b].drawButton(false, this->menuLabelWindow(current_menu->list->get(x).name));
@@ -9709,7 +10324,7 @@ index 8b9bfe8..0bf477a 100644
      display_obj.tft.setFreeFont(NULL);
    #endif
  }
-@@ -221,30 +437,211 @@ void MenuFunctions::buttonSelected(int b, int x, uint16_t text_offset) {
+@@ -221,30 +521,223 @@ void MenuFunctions::buttonSelected(int b, int x, uint16_t text_offset) {
        uint16_t setting_color = current_menu->list->get(x).selected ? TFT_GREEN : TFT_RED;
        display_obj.key[b].initButton(&display_obj.tft, KEY_X, KEY_Y + b * (KEY_H + KEY_SPACING_Y), KEY_W, KEY_H, TFT_BLACK, TFT_LIGHTGREY, setting_color, (char*)"", KEY_TEXTSIZE);
        display_obj.key[b].drawButton(false, this->menuLabelWindow(current_menu->list->get(x).name, text_offset));
@@ -9919,12 +10534,24 @@ index 8b9bfe8..0bf477a 100644
 +  display_obj.tft.print(lbl);
 +}
 +} // namespace
++
++void MenuFunctions::drawDemiurgDockPublic() {
++  display_obj.tft.fillRect(0, kDockTopY, TFT_WIDTH, TFT_HEIGHT - kDockTopY, 0x0841);
++  display_obj.tft.drawFastHLine(0, kDockTopY, TFT_WIDTH, 0x4A69);
++  for (int i = 0; i < 4; i++) {
++    drawDemiurgDockButton(i, false, true);
++  }
++}
 +#endif
 +
  void MenuFunctions::displayMenuButtons() {
 -  #if defined(HAS_TOUCH) && !defined(MARAUDER_M5STACK_CORE2_AWS)
 +  #if defined(DEMIURG_MARAUDER_OVERRIDE)
-+    const bool can_back = (current_menu != &mainMenu) || (wifi_scan_obj.currentScanMode != WIFI_SCAN_OFF);
++    const bool in_menu_mode =
++        wifi_scan_obj.currentScanMode == WIFI_SCAN_OFF ||
++        wifi_scan_obj.currentScanMode == WIFI_CONNECTED ||
++        wifi_scan_obj.currentScanMode == OTA_UPDATE;
++    const bool can_back = (current_menu != &mainMenu) || !in_menu_mode;
 +    display_obj.tft.fillRect(0, kDockTopY, TFT_WIDTH, TFT_HEIGHT - kDockTopY, 0x0841);
 +    display_obj.tft.drawFastHLine(0, kDockTopY, TFT_WIDTH, 0x4A69);
 +    for (int i = 0; i < 4; i++) {
@@ -9934,7 +10561,7 @@ index 8b9bfe8..0bf477a 100644
      // Draw lines to show each menu button
      for (int i = 0; i < 3; i++) {
  
-@@ -321,7 +718,12 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -321,7 +814,12 @@ void MenuFunctions::main(uint32_t currentTime)
        (wifi_scan_obj.currentScanMode == WIFI_SCAN_GPS_DATA) ||
        (wifi_scan_obj.currentScanMode == GPS_POI) ||
        (wifi_scan_obj.currentScanMode == GPS_TRACKER) ||
@@ -9948,7 +10575,7 @@ index 8b9bfe8..0bf477a 100644
      if (wifi_scan_obj.orient_display) {
        this->orientDisplay();
        wifi_scan_obj.orient_display = false;
-@@ -358,6 +760,12 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -358,6 +856,12 @@ void MenuFunctions::main(uint32_t currentTime)
  
    this->updateMenuMarquee(currentTime);
  
@@ -9961,7 +10588,7 @@ index 8b9bfe8..0bf477a 100644
  
    boolean pressed = false;
    // This is code from bodmer's keypad example
-@@ -382,7 +790,12 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -382,7 +886,12 @@ void MenuFunctions::main(uint32_t currentTime)
  	  (wifi_scan_obj.currentScanMode != WIFI_ATTACK_FUNNY_BEACON) &&
        (wifi_scan_obj.currentScanMode != WIFI_ATTACK_RICK_ROLL))
      #if defined(MARAUDER_V8)
@@ -9975,7 +10602,7 @@ index 8b9bfe8..0bf477a 100644
      #endif
      display_obj.displayBuffer();
  
-@@ -424,7 +837,7 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -424,7 +933,7 @@ void MenuFunctions::main(uint32_t currentTime)
  
  
    // Brightness gesture: hold top or bottom zone 1.5s to enter brightness mode
@@ -9984,7 +10611,7 @@ index 8b9bfe8..0bf477a 100644
      bool touching_menu_control = false;
      if (pressed) {
        for (uint8_t b = BUTTON_ARRAY_LEN; b < BUTTON_ARRAY_LEN + 3; b++) {
-@@ -500,7 +913,12 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -500,7 +1009,13 @@ void MenuFunctions::main(uint32_t currentTime)
          (wifi_scan_obj.currentScanMode != WIFI_SCAN_GPS_DATA) &&
          (wifi_scan_obj.currentScanMode != GPS_POI) &&
          (wifi_scan_obj.currentScanMode != GPS_TRACKER) &&
@@ -9992,13 +10619,44 @@ index 8b9bfe8..0bf477a 100644
 +        (wifi_scan_obj.currentScanMode != WIFI_SCAN_GPS_NMEA)
 +        #ifdef DEMIURG_MARAUDER_OVERRIDE
 +          && !isSubGhzScanMode(wifi_scan_obj.currentScanMode)
++          && !isDemiurgAnySniffer(wifi_scan_obj.currentScanMode)
 +          && (wifi_scan_obj.currentScanMode != DEMIURG_FLASHBANG)
 +        #endif
 +        )
      {
        #if defined(HAS_CSI_MOTION)
          if (wifi_scan_obj.currentScanMode == WIFI_SCAN_CSI_MOTION) {
-@@ -771,43 +1189,171 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -749,17 +1264,19 @@ void MenuFunctions::main(uint32_t currentTime)
+         (wifi_scan_obj.currentScanMode != WIFI_ATTACK_SLEEP_TARGETED) &&
+         (wifi_scan_obj.currentScanMode != WIFI_ATTACK_SAE_COMMIT) &&
+         (wifi_scan_obj.currentScanMode != WIFI_ATTACK_MIMIC) &&
+-        (wifi_scan_obj.currentScanMode != WIFI_SCAN_PACKET_RATE) &&
+-        (wifi_scan_obj.currentScanMode != WIFI_SCAN_RAW_CAPTURE) &&
+-        (wifi_scan_obj.currentScanMode != WIFI_SCAN_CHAN_ANALYZER) &&
+-        (wifi_scan_obj.currentScanMode != WIFI_SCAN_CHAN_ACT) &&
+-        (wifi_scan_obj.currentScanMode != WIFI_SCAN_SIG_STREN) &&
+-        (wifi_scan_obj.currentScanMode != WIFI_SCAN_AP) &&
+-        (wifi_scan_obj.currentScanMode != BT_SCAN_FLOCK) &&
+-        (wifi_scan_obj.currentScanMode != WIFI_SCAN_PROBE) &&
+-        (wifi_scan_obj.currentScanMode != WIFI_SCAN_DEAUTH) &&
++        #ifndef DEMIURG_MARAUDER_OVERRIDE
++          (wifi_scan_obj.currentScanMode != WIFI_SCAN_PACKET_RATE) &&
++          (wifi_scan_obj.currentScanMode != WIFI_SCAN_RAW_CAPTURE) &&
++          (wifi_scan_obj.currentScanMode != WIFI_SCAN_CHAN_ANALYZER) &&
++          (wifi_scan_obj.currentScanMode != WIFI_SCAN_CHAN_ACT) &&
++          (wifi_scan_obj.currentScanMode != WIFI_SCAN_SIG_STREN) &&
++          (wifi_scan_obj.currentScanMode != WIFI_SCAN_AP) &&
++          (wifi_scan_obj.currentScanMode != BT_SCAN_FLOCK) &&
++          (wifi_scan_obj.currentScanMode != WIFI_SCAN_PROBE) &&
++          (wifi_scan_obj.currentScanMode != WIFI_SCAN_DEAUTH) &&
++          (wifi_scan_obj.currentScanMode != WIFI_SCAN_EAPOL) &&
++        #endif
+ 		    (wifi_scan_obj.currentScanMode != WIFI_ATTACK_FUNNY_BEACON) &&
+-        (wifi_scan_obj.currentScanMode != WIFI_SCAN_EAPOL) &&
+         (wifi_scan_obj.currentScanMode != WIFI_ATTACK_RICK_ROLL))
+     {
+       // Need this to set all keys to false
+@@ -771,50 +1288,226 @@ void MenuFunctions::main(uint32_t currentTime)
          }
        }*/
  
@@ -10050,12 +10708,13 @@ index 8b9bfe8..0bf477a 100644
 +            wifi_scan_obj.currentScanMode == GPS_TRACKER ||
 +            wifi_scan_obj.currentScanMode == GPS_POI ||
 +            wifi_scan_obj.currentScanMode == DEMIURG_FLASHBANG ||
++            isDemiurgAnySniffer(wifi_scan_obj.currentScanMode) ||
 +            isSubGhzScanMode(wifi_scan_obj.currentScanMode);
 +
 +        static uint32_t dock_lockout_until = 0;
 +
 +        if (dock_screen) {
-+          const bool can_back = (current_menu != &mainMenu) || (wifi_scan_obj.currentScanMode != WIFI_SCAN_OFF);
++          const bool can_back = (current_menu != &mainMenu) || !menu_navigation_active;
 +          int8_t cur_btn = -1;
 +          if (pressed && currentTime >= dock_lockout_until && t_y >= kDockTopY) {
 +            cur_btn = constrain((int)(t_x / 60), 0, 3);
@@ -10081,11 +10740,11 @@ index 8b9bfe8..0bf477a 100644
 +            } else if (!pressed && demiurg_dock_held == 0 && can_back) {
 +              dock_lockout_until = currentTime + 200;
 +              demiurg_dock_held = -1;
-+              if (current_menu && current_menu->parentMenu != NULL) {
++              if (current_menu && current_menu->backAction) {
++                auto back_fn = current_menu->backAction;
++                back_fn();
++              } else if (current_menu && current_menu->parentMenu != NULL) {
 +                this->changeMenu(current_menu->parentMenu, true);
-+              } else if (current_menu && current_menu->list && current_menu->list->size() > 0 &&
-+                         current_menu->list->get(0).name == text09) {
-+                current_menu->list->get(0).callable();
 +              } else if (current_menu != &mainMenu) {
 +                this->changeMenu(&mainMenu, true);
 +              }
@@ -10112,6 +10771,47 @@ index 8b9bfe8..0bf477a 100644
 +                drawDemiurgFlashbang();
 +              }
 +            }
++            if (isDemiurgChannelSniffer(wifi_scan_obj.currentScanMode)) {
++              if (!pressed && demiurg_dock_held == 1) {
++                dock_lockout_until = currentTime + 160;
++                wifi_scan_obj.stepDemiurgSnifferChannel(-1);
++              } else if (!pressed && demiurg_dock_held == 2) {
++                dock_lockout_until = currentTime + 160;
++                wifi_scan_obj.stepDemiurgSnifferChannel(+1);
++              } else if (!pressed && demiurg_dock_held == 3) {
++                dock_lockout_until = currentTime + 180;
++                wifi_scan_obj.toggleDemiurgSnifferHop();
++              }
++            } else if (wifi_scan_obj.currentScanMode == WIFI_SCAN_CHAN_ACT) {
++              #ifdef HAS_DUAL_BAND
++                const uint8_t max_page = max((uint8_t)1, (uint8_t)((DUAL_BAND_CHANNELS + CHAN_PER_PAGE - 1) / CHAN_PER_PAGE));
++              #else
++                const uint8_t max_page = max((uint8_t)1, (uint8_t)((MAX_CHANNEL + CHAN_PER_PAGE - 1) / CHAN_PER_PAGE));
++              #endif
++              if (!pressed && demiurg_dock_held == 1) {
++                dock_lockout_until = currentTime + 160;
++                wifi_scan_obj.activity_page = (wifi_scan_obj.activity_page > 1) ? (wifi_scan_obj.activity_page - 1) : max_page;
++                wifi_scan_obj.drawChannelLine();
++                wifi_scan_obj.updateDemiurgSnifferBar(true);
++              } else if (!pressed && demiurg_dock_held == 2) {
++                dock_lockout_until = currentTime + 160;
++                wifi_scan_obj.activity_page = (wifi_scan_obj.activity_page < max_page) ? (wifi_scan_obj.activity_page + 1) : 1;
++                wifi_scan_obj.drawChannelLine();
++                wifi_scan_obj.updateDemiurgSnifferBar(true);
++              } else if (!pressed && demiurg_dock_held == 3) {
++                dock_lockout_until = currentTime + 180;
++                memset(wifi_scan_obj.channel_activity, 0, sizeof(wifi_scan_obj.channel_activity));
++                display_obj.tft.fillRect(0, 100, SCREEN_WIDTH, 151, TFT_BLACK);
++              }
++            }
++            #if defined(HAS_CSI_MOTION)
++              else if (wifi_scan_obj.currentScanMode == WIFI_SCAN_CSI_MOTION) {
++                if (!pressed && demiurg_dock_held == 3) {
++                  dock_lockout_until = currentTime + 200;
++                  csi_motion_obj.recalibrate();
++                }
++              }
++            #endif
 +            if (isSubGhzScanMode(wifi_scan_obj.currentScanMode)) {
 +              if (!pressed && demiurg_dock_held == 1) {
 +                dock_lockout_until = currentTime + 160;
@@ -10145,6 +10845,10 @@ index 8b9bfe8..0bf477a 100644
 +                stopDemiurgFlashbang();
 +                wifi_scan_obj.currentScanMode = WIFI_SCAN_OFF;
 +                this->changeMenu(&deviceMenu, true);
++              } else if (isDemiurgAnySniffer(wifi_scan_obj.currentScanMode)) {
++                wifi_scan_obj.StartScan(WIFI_SCAN_OFF);
++                display_obj.init();
++                this->changeMenu(current_menu, true);
 +              } else if (isSubGhzScanMode(wifi_scan_obj.currentScanMode)) {
 +                subghz_obj.stop();
 +                wifi_scan_obj.currentScanMode = WIFI_SCAN_OFF;
@@ -10203,7 +10907,63 @@ index 8b9bfe8..0bf477a 100644
  
        if (menu_button >= 0) {
          if (menu_button == UP_BUTTON) {
-@@ -1345,6 +1891,10 @@ void MenuFunctions::battery2(bool initial)
+           if ((wifi_scan_obj.currentScanMode == WIFI_SCAN_OFF) ||
+               (wifi_scan_obj.currentScanMode == WIFI_CONNECTED) ||
+               (wifi_scan_obj.currentScanMode == OTA_UPDATE)) {
+-            if (current_menu->selected > 0) {
++            if (!current_menu || !current_menu->list || current_menu->list->size() <= 1) {
++              // Empty or single-item menu: nothing to move
++            } else if (current_menu->selected > 0) {
+               current_menu->selected--;
+               // Page up
+               if (current_menu->selected < this->menu_start_index) {
+@@ -832,9 +1525,11 @@ void MenuFunctions::main(uint32_t currentTime)
+                 this->buildButtons(current_menu, current_menu->selected + 1 - BUTTON_SCREEN_LIMIT);
+                 this->displayCurrentMenu(current_menu->selected + 1 - BUTTON_SCREEN_LIMIT);
+               }
+-              this->buttonSelected(current_menu->selected, current_menu->selected);
+-              if (!current_menu->list->get(0).selected || (current_menu->list->get(0).icon == SETTINGS && current_menu->list->get(0).color == TFTLIGHTGREY))
+-                this->buttonNotSelected(0, this->menu_start_index);
++              else {
++                this->buttonSelected(current_menu->selected - this->menu_start_index, current_menu->selected);
++                if (!current_menu->list->get(0).selected || (current_menu->list->get(0).icon == SETTINGS && current_menu->list->get(0).color == TFTLIGHTGREY))
++                  this->buttonNotSelected(0, this->menu_start_index);
++              }
+             }
+           }
+           else if ((wifi_scan_obj.currentScanMode == WIFI_PACKET_MONITOR) ||
+@@ -878,7 +1573,9 @@ void MenuFunctions::main(uint32_t currentTime)
+           if ((wifi_scan_obj.currentScanMode == WIFI_SCAN_OFF) ||
+               (wifi_scan_obj.currentScanMode == WIFI_CONNECTED) ||
+               (wifi_scan_obj.currentScanMode == OTA_UPDATE)) {
+-            if (current_menu->selected < current_menu->list->size() - 1) {
++            if (!current_menu || !current_menu->list || current_menu->list->size() <= 1) {
++              // Empty or single-item menu: nothing to move
++            } else if (current_menu->selected < current_menu->list->size() - 1) {
+               current_menu->selected++;
+               // Page down
+               if (current_menu->selected - this->menu_start_index >= BUTTON_SCREEN_LIMIT) {
+@@ -892,7 +1589,7 @@ void MenuFunctions::main(uint32_t currentTime)
+             }
+             // Loop to beginning
+             else {
+-              if (current_menu->selected >= BUTTON_SCREEN_LIMIT) {
++              if (current_menu->selected >= BUTTON_SCREEN_LIMIT || this->menu_start_index > 0) {
+                 current_menu->selected = 0;
+                 this->buildButtons(current_menu);
+                 this->displayCurrentMenu();
+@@ -944,7 +1641,9 @@ void MenuFunctions::main(uint32_t currentTime)
+           }
+         }
+         if(menu_button == SELECT_BUTTON) {
+-          current_menu->list->get(current_menu->selected).callable();
++          if (current_menu && current_menu->list && current_menu->selected < current_menu->list->size()) {
++            current_menu->list->get(current_menu->selected).callable();
++          }
+         }
+         else {
+           if ((wifi_scan_obj.currentScanMode == WIFI_SCAN_OFF) ||
+@@ -1345,6 +2044,10 @@ void MenuFunctions::battery2(bool initial)
  
  void MenuFunctions::updateStatusBar()
  {
@@ -10214,7 +10974,7 @@ index 8b9bfe8..0bf477a 100644
    display_obj.tft.setTextSize(1);
  
    bool status_changed = false;
-@@ -1550,6 +2100,10 @@ void MenuFunctions::updateStatusBar()
+@@ -1550,6 +2253,10 @@ void MenuFunctions::updateStatusBar()
  
  void MenuFunctions::drawStatusBar()
  {
@@ -10225,7 +10985,7 @@ index 8b9bfe8..0bf477a 100644
    display_obj.tft.setTextSize(1);
    #ifdef HAS_MINI_SCREEN
      display_obj.tft.setFreeFont(NULL);
-@@ -2248,6 +2802,12 @@ void MenuFunctions::RunSetup()
+@@ -2248,6 +2955,12 @@ void MenuFunctions::RunSetup()
        gpsInfoMenu.list = new LinkedList<MenuNode>();
      }
    #endif
@@ -10238,7 +10998,7 @@ index 8b9bfe8..0bf477a 100644
  
    // Device menu stuff
    failedUpdateMenu.list = new LinkedList<MenuNode>();
-@@ -2329,7 +2889,11 @@ void MenuFunctions::RunSetup()
+@@ -2329,7 +3042,11 @@ void MenuFunctions::RunSetup()
    reconMenu.buildKind = MenuBuildKind::RECON;
  
    // Work menu names
@@ -10251,7 +11011,7 @@ index 8b9bfe8..0bf477a 100644
    reconMenu.name = "Recon";
    wifiMenu.name = text_table1[7];
    deviceMenu.name = text_table1[9];
-@@ -2387,6 +2951,10 @@ void MenuFunctions::RunSetup()
+@@ -2387,6 +3104,10 @@ void MenuFunctions::RunSetup()
      gpsInfoMenu.name = "GPS Data";
      //wardrivingMenu.name = "Wardriving";
    #endif
@@ -10262,7 +11022,7 @@ index 8b9bfe8..0bf477a 100644
    htmlMenu.name = "EP HTML List";
    miniKbMenu.name = "Mini Keyboard";
  
-@@ -2532,16 +3100,46 @@ void MenuFunctions::RunSetup()
+@@ -2532,16 +3253,46 @@ void MenuFunctions::RunSetup()
          this->changeMenu(gpsPOIMenu.parentMenu, true);
        });
        this->addNodes(&gpsPOIMenu, "Mark POI", TFTCYAN, GPS_MENU, [this]() {
@@ -10319,7 +11079,111 @@ index 8b9bfe8..0bf477a 100644
        });
  
        // GPS Info Menu
-@@ -5006,30 +5604,60 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -3598,19 +4349,20 @@ void MenuFunctions::buildWiFiGeneralMenu()
+       ProbeReqSsid cur_ssid = probe_req_ssids->get(i);
+       // This is the menu node
+       String button_name = "[" + String(cur_ssid.requests) + "]" + screenName(cur_ssid.essid);
++      const int node_idx = selectProbeSSIDsMenu.list->size();
+       this->addNodes(
+         &selectProbeSSIDsMenu,
+         button_name.c_str(),
+         TFTCYAN,
+         255,
+-        [this, i]() {
++        [this, i, node_idx]() {
+           ProbeReqSsid new_ssid = probe_req_ssids->get(i);
+           new_ssid.selected = !probe_req_ssids->get(i).selected;
+ 
+           // Change selection status of menu node
+-          MenuNode new_node = current_menu->list->get(i + 1);
+-          new_node.selected = !current_menu->list->get(i + 1).selected;
+-          current_menu->list->set(i + 1, new_node);
++          MenuNode new_node = current_menu->list->get(node_idx);
++          new_node.selected = !current_menu->list->get(node_idx).selected;
++          current_menu->list->set(node_idx, new_node);
+ 
+           probe_req_ssids->set(i, new_ssid);
+         },
+@@ -3710,15 +4462,15 @@ void MenuFunctions::buildWiFiGeneralMenu()
+       });
+ 
+       this->addNodes(&wifiAPMenu, "Select ALL", TFTGREEN, 255, [this](){
+-
++        const int base_idx = current_menu->list->size() - access_points->size();
+         for (int x = 0; x < access_points->size(); x++) {
+           AccessPoint new_ap = access_points->get(x);
+           new_ap.selected = !access_points->get(x).selected;
+           access_points->set(x, new_ap);
+ 
+-          MenuNode new_node = current_menu->list->get(x + 2);
+-          new_node.selected = !current_menu->list->get(x + 2).selected;
+-          current_menu->list->set(x + 2, new_node);
++          MenuNode new_node = current_menu->list->get(base_idx + x);
++          new_node.selected = !current_menu->list->get(base_idx + x).selected;
++          current_menu->list->set(base_idx + x, new_node);
+         }
+ 
+         this->changeMenu(current_menu, true);
+@@ -3729,14 +4481,15 @@ void MenuFunctions::buildWiFiGeneralMenu()
+       for (int i = 0; i < access_points->size(); i++) {
+         // This is the menu node
+         const String label = screenName(access_points->get(i).essid);
+-        this->addNodes(&wifiAPMenu, label.c_str(), TFTCYAN, 255, [this, i](){
++        const int node_idx = wifiAPMenu.list->size();
++        this->addNodes(&wifiAPMenu, label.c_str(), TFTCYAN, 255, [this, i, node_idx](){
+         AccessPoint new_ap = access_points->get(i);
+         new_ap.selected = !access_points->get(i).selected;
+ 
+         // Change selection status of menu node
+-        MenuNode new_node = current_menu->list->get(i + 2);
+-        new_node.selected = !current_menu->list->get(i + 2).selected;
+-        current_menu->list->set(i + 2, new_node);
++        MenuNode new_node = current_menu->list->get(node_idx);
++        new_node.selected = !current_menu->list->get(node_idx).selected;
++        current_menu->list->set(node_idx, new_node);
+ 
+         access_points->set(i, new_ap);
+         }, access_points->get(i).selected);
+@@ -3808,15 +4561,15 @@ void MenuFunctions::buildWiFiGeneralMenu()
+           });
+ 
+           this->addNodes(&wifiStationMenu, "Select ALL", TFTGREEN, 255, [this, i](){
+-
++            const int base_idx = current_menu->list->size() - access_points->get(i).stations->size();
+             for (int y = 0; y < access_points->get(i).stations->size(); y++) {
+               int cur_ap_sta_inx = access_points->get(i).stations->get(y);
+               const bool selected = !stations->get(cur_ap_sta_inx).selected;
+ 
+               // Change selection status of menu node
+-              MenuNode new_node = current_menu->list->get(y + 2);
+-              new_node.selected = !current_menu->list->get(y + 2).selected;
+-              current_menu->list->set(y + 2, new_node);
++              MenuNode new_node = current_menu->list->get(base_idx + y);
++              new_node.selected = !current_menu->list->get(base_idx + y).selected;
++              current_menu->list->set(base_idx + y, new_node);
+ 
+               wifi_scan_obj.setStationSelected(cur_ap_sta_inx, selected);
+             }
+@@ -3830,13 +4583,14 @@ void MenuFunctions::buildWiFiGeneralMenu()
+             int cur_ap_sta = access_points->get(i).stations->get(x);
+ 
+             const String station_label = screenMac(macToString(stations->get(cur_ap_sta)));
+-            this->addNodes(&wifiStationMenu, station_label.c_str(), TFTCYAN, 255, [this, i, cur_ap_sta, x](){
++            const int node_idx = wifiStationMenu.list->size();
++            this->addNodes(&wifiStationMenu, station_label.c_str(), TFTCYAN, 255, [this, i, cur_ap_sta, node_idx](){
+             const bool selected = !stations->get(cur_ap_sta).selected;
+ 
+             // Change selection status of menu node
+-            MenuNode new_node = current_menu->list->get(x + 2);
+-            new_node.selected = !current_menu->list->get(x + 2).selected;
+-            current_menu->list->set(x + 2, new_node);
++            MenuNode new_node = current_menu->list->get(node_idx);
++            new_node.selected = !current_menu->list->get(node_idx).selected;
++            current_menu->list->set(node_idx, new_node);
+ 
+             wifi_scan_obj.setStationSelected(cur_ap_sta, selected);
+             }, stations->get(cur_ap_sta).selected);
+@@ -5006,30 +5760,60 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
  
    switch (menu->buildKind) {
      case MenuBuildKind::MAIN:
@@ -10401,7 +11265,82 @@ index 8b9bfe8..0bf477a 100644
        break;
  
      case MenuBuildKind::RECON:
-@@ -5567,7 +6195,22 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5204,16 +5988,26 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+         });
+       #endif
+       this->addNodes(menu, "Channel Analyzer", TFTCYAN, PACKET_MONITOR, [this]() {
+-        display_obj.clearScreen();
+-        this->drawStatusBar();
+-        this->renderGraphUI(WIFI_SCAN_CHAN_ANALYZER);
+-        wifi_scan_obj.StartScan(WIFI_SCAN_CHAN_ANALYZER, TFT_CYAN);
++        #ifdef DEMIURG_MARAUDER_OVERRIDE
++          wifi_scan_obj.StartScan(WIFI_SCAN_CHAN_ANALYZER, TFT_CYAN);
++          this->renderGraphUI(WIFI_SCAN_CHAN_ANALYZER);
++        #else
++          display_obj.clearScreen();
++          this->drawStatusBar();
++          this->renderGraphUI(WIFI_SCAN_CHAN_ANALYZER);
++          wifi_scan_obj.StartScan(WIFI_SCAN_CHAN_ANALYZER, TFT_CYAN);
++        #endif
+       });
+       this->addNodes(menu, "Channel Summary", TFTORANGE, PACKET_MONITOR, [this]() {
+-        display_obj.clearScreen();
+-        this->drawStatusBar();
+-        this->renderGraphUI(WIFI_SCAN_CHAN_ACT);
+-        wifi_scan_obj.StartScan(WIFI_SCAN_CHAN_ACT, TFT_CYAN);
++        #ifdef DEMIURG_MARAUDER_OVERRIDE
++          wifi_scan_obj.StartScan(WIFI_SCAN_CHAN_ACT, TFT_CYAN);
++          this->renderGraphUI(WIFI_SCAN_CHAN_ACT);
++        #else
++          display_obj.clearScreen();
++          this->drawStatusBar();
++          this->renderGraphUI(WIFI_SCAN_CHAN_ACT);
++          wifi_scan_obj.StartScan(WIFI_SCAN_CHAN_ACT, TFT_CYAN);
++        #endif
+       });
+       this->addNodes(menu, text_table1[58], TFTWHITE, PACKET_MONITOR, [this]() {
+         display_obj.clearScreen();
+@@ -5268,6 +6062,12 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+                 screenName(access_points->get(i).essid) : screenMac(macToString(access_points->get(i).bssid));
+             this->addNodes(&wifiAPMenu, label.c_str(), TFTCYAN, 255, [this, i]() {
+               const AccessPoint& ap = access_points->get(i);
++              #ifdef DEMIURG_MARAUDER_OVERRIDE
++                display_obj.clearScreen();
++                this->drawStatusBar();
++                display_obj.updateBanner("CSI MOTION");
++                this->drawDemiurgDockPublic();
++              #endif
+               if (!csi_motion_obj.start(ap.bssid, ap.essid, ap.channel)) {
+                 display_obj.clearScreen();
+                 display_obj.showCenterText("CSI start failed", SCREEN_HEIGHT / 2);
+@@ -5547,15 +6347,17 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+       #ifdef HAS_SD
+         if (sd_obj.supported) {
+           sdDeleteMenu.parentMenu = &deviceMenu;
+-          this->addNodes(menu, "Update Firmware", TFTORANGE, SD_UPDATE, [this]() {
+-            display_obj.clearScreen();
+-            display_obj.tft.setTextWrap(false);
+-            display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
+-            display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
+-            display_obj.tft.println("Loading...");
+-            this->buildSDFileMenu(true);
+-            this->changeMenu(&sdDeleteMenu, true);
+-          });
++          #ifndef DEMIURG_INTERNAL_FS
++            this->addNodes(menu, "Update Firmware", TFTORANGE, SD_UPDATE, [this]() {
++              display_obj.clearScreen();
++              display_obj.tft.setTextWrap(false);
++              display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
++              display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
++              display_obj.tft.println("Loading...");
++              this->buildSDFileMenu(true);
++              this->changeMenu(&sdDeleteMenu, true);
++            });
++          #endif
+           this->addNodes(menu, "Backup SPIFFS", TFTGREEN, SD_UPDATE, [this]() {
+             cli_obj.runCommand(BACKUP_SPIFFS_CMD);
+           });
+@@ -5567,7 +6369,22 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
        this->addNodes(menu, "Save/Load Files", TFTCYAN, SD_UPDATE, [this]() {
          this->changeMenu(&saveFileMenu, true);
        });
@@ -10425,7 +11364,20 @@ index 8b9bfe8..0bf477a 100644
          this->addNodes(menu, "Brightness", TFTYELLOW, BRIGHTNESS, [this]() {
            this->brightnessMode();
          });
-@@ -5604,21 +6247,46 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5586,7 +6403,11 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+       #ifdef HAS_SD
+         if (sd_obj.supported) {
+           sdDeleteMenu.parentMenu = &deviceMenu;
+-          this->addNodes(menu, "SD File Browser", TFTCYAN, SD_UPDATE, [this]() {
++          #ifdef DEMIURG_INTERNAL_FS
++            this->addNodes(menu, "Flash Files", TFTCYAN, SD_UPDATE, [this]() {
++          #else
++            this->addNodes(menu, "SD File Browser", TFTCYAN, SD_UPDATE, [this]() {
++          #endif
+             display_obj.clearScreen();
+             display_obj.tft.setTextWrap(false);
+             display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
+@@ -5604,21 +6425,46 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
          this->addNodes(menu, text09, TFTLIGHTGREY, 0, [this]() {
            this->changeMenu(gpsMenu.parentMenu, true);
          });
@@ -10487,7 +11439,7 @@ index 8b9bfe8..0bf477a 100644
          this->addNodes(menu, "GPS POI", TFTCYAN, GPS_MENU, [this]() {
            wifi_scan_obj.StartScan(GPS_POI, TFT_CYAN);
            wifi_scan_obj.currentScanMode = WIFI_SCAN_OFF;
-@@ -5627,6 +6295,50 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5627,6 +6473,50 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
          break;
      #endif
  
@@ -10538,7 +11490,246 @@ index 8b9bfe8..0bf477a 100644
      case MenuBuildKind::EAGER:
        break;
    }
-@@ -5962,6 +6674,9 @@ void MenuFunctions::buildButtons(Menu *menu, int starting_index, const char* but
+@@ -5644,6 +6534,12 @@ void MenuFunctions::releaseLazyMenu(Menu* menu)
+ 
+ void MenuFunctions::addNodes(Menu * menu, const char* name, uint8_t color, int place, std::function<void()> callable, bool selected)
+ {
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    if (menu && name && strcmp(name, text09) == 0) {
++      menu->backAction = callable;
++      return;
++    }
++  #endif
+   //Serial.println("Building node: " + name);
+   menu->list->add(MenuNode{String(name), false, color, place, selected, callable});
+ }
+@@ -5715,6 +6611,19 @@ float MenuFunctions::graphScaleCheckSmall(const uint8_t array[CHAN_PER_PAGE]) {
+ }
+ 
+ void MenuFunctions::drawMaxLine(int16_t value, uint16_t color) {
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    constexpr int16_t kGraphBot = 250;
++    constexpr int16_t kGraphTop = 102;
++    const int16_t h = min((int16_t)(kGraphBot - kGraphTop - 2), (int16_t)(value * this->_graph_scale * 0.90f));
++    const int16_t ly = max(kGraphTop, (int16_t)(kGraphBot - h));
++    display_obj.tft.drawFastHLine(0, ly, SCREEN_WIDTH, color);
++    display_obj.tft.setCursor(4, max(kGraphTop, (int16_t)(ly - 9)));
++    display_obj.tft.setFreeFont(NULL);
++    display_obj.tft.setTextColor(color, TFT_BLACK);
++    display_obj.tft.setTextSize(1);
++    display_obj.tft.print((String)(value / BASE_MULTIPLIER));
++    return;
++  #endif
+   display_obj.tft.drawLine(0, TFT_HEIGHT - (value * this->_graph_scale), TFT_WIDTH, TFT_HEIGHT - (value * this->_graph_scale), color);
+   display_obj.tft.setCursor(0, TFT_HEIGHT - (value * this->_graph_scale));
+   display_obj.tft.setTextColor(color, TFT_BLACK);
+@@ -5723,6 +6632,18 @@ void MenuFunctions::drawMaxLine(int16_t value, uint16_t color) {
+ }
+ 
+ void MenuFunctions::drawMaxLine(uint8_t value, uint16_t color) {
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    constexpr int16_t kGraphBot = 250;
++    constexpr int16_t kGraphTop = 102;
++    const int16_t h = min((int16_t)(kGraphBot - kGraphTop - 2), (int16_t)(value * this->_graph_scale * 0.90f));
++    const int16_t ly = max(kGraphTop, (int16_t)(kGraphBot - h));
++    display_obj.tft.setCursor(4, max(kGraphTop, (int16_t)(ly - 9)));
++    display_obj.tft.setFreeFont(NULL);
++    display_obj.tft.setTextColor(color, TFT_BLACK);
++    display_obj.tft.setTextSize(1);
++    display_obj.tft.print((String)value);
++    return;
++  #endif
+   //display_obj.tft.drawLine(0, TFT_HEIGHT - (value * this->_graph_scale), TFT_WIDTH, TFT_HEIGHT - (value * this->_graph_scale), color);
+   display_obj.tft.setCursor(0, TFT_HEIGHT - (value * this->_graph_scale));
+   display_obj.tft.setTextColor(color, TFT_BLACK);
+@@ -5731,6 +6652,47 @@ void MenuFunctions::drawMaxLine(uint8_t value, uint16_t color) {
+ }
+ 
+ void MenuFunctions::drawGraphSmall(uint8_t *values) {
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++  {
++    constexpr int16_t kGraphTop = 102;
++    constexpr int16_t kGraphBot = 250;
++    constexpr int16_t kGraphH   = kGraphBot - kGraphTop;
++    auto& t = display_obj.tft;
++    uint8_t maxValue = 0;
++    const int slot_w = SCREEN_WIDTH / CHAN_PER_PAGE;
++    const int bar_w = max(10, slot_w - 10);
++
++    t.fillRect(0, kGraphTop, SCREEN_WIDTH, kGraphH + 1, TFT_BLACK);
++    for (int i = 0; i < CHAN_PER_PAGE; i++) {
++      const int idx = i + (CHAN_PER_PAGE * (wifi_scan_obj.activity_page - 1));
++      #ifdef HAS_DUAL_BAND
++        if (idx >= DUAL_BAND_CHANNELS) continue;
++      #else
++        if (idx >= MAX_CHANNEL) continue;
++      #endif
++      const uint8_t v = values[idx];
++      if (v > maxValue) maxValue = v;
++      const int16_t x = i * slot_w + (slot_w - bar_w) / 2;
++      const int16_t bh = min((int16_t)(kGraphH - 12), (int16_t)(v * this->_graph_scale * 0.90f));
++      if (bh > 0) {
++        const uint16_t col = (bh > (kGraphH * 2) / 3) ? TFT_RED :
++                             (bh > kGraphH / 3) ? TFT_YELLOW : TFT_CYAN;
++        t.fillRect(x, kGraphBot - bh, bar_w, bh, col);
++      }
++      t.drawFastVLine(i * slot_w, kGraphTop, kGraphH, 0x18E3);
++      if (v > 0) {
++        t.setFreeFont(NULL);
++        t.setTextSize(1);
++        t.setTextColor(TFT_WHITE, TFT_BLACK);
++        t.setCursor(x + 2, max((int16_t)(kGraphTop + 1), (int16_t)(kGraphBot - bh - 10)));
++        t.print((unsigned)v);
++      }
++    }
++    t.drawFastHLine(0, kGraphBot, SCREEN_WIDTH, 0x3186);
++    wifi_scan_obj.updateDemiurgSnifferBar();
++    return;
++  }
++  #endif
+   uint8_t maxValue = 0;
+   //(i + (CHAN_PER_PAGE * (this->activity_page - 1)))
+ 
+@@ -5777,6 +6739,40 @@ void MenuFunctions::drawGraphSmall(uint8_t *values) {
+ }
+ 
+ void MenuFunctions::drawGraph(int16_t *values) {
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++  {
++    constexpr int16_t kGraphTop = 102;
++    constexpr int16_t kGraphBot = 250;
++    constexpr int16_t kGraphH   = kGraphBot - kGraphTop;
++    auto& t = display_obj.tft;
++    int16_t maxValue = 0;
++    int32_t total = 0;
++    t.startWrite();
++    for (int i = SCREEN_WIDTH - 1; i >= 0; i--) {
++      t.drawFastVLine(i, kGraphTop, kGraphH, TFT_BLACK);
++      if (values[i] >= 0) {
++        total += values[i];
++        if (values[i] > maxValue) maxValue = values[i];
++        int16_t h = min((int16_t)(kGraphH - 2), (int16_t)(values[i] * this->_graph_scale * 0.90f));
++        if (h > 0) {
++          t.drawFastVLine(i, kGraphBot - h, h, TFT_CYAN);
++        }
++      } else {
++        int16_t ch_val = -values[i];
++        t.drawFastVLine(i, kGraphTop, kGraphH, TFT_RED);
++        t.setFreeFont(NULL);
++        t.setTextSize(1);
++        t.setTextColor(TFT_BLACK, TFT_RED);
++        t.setCursor(min(i, SCREEN_WIDTH - 14), kGraphTop + 2);
++        t.print((int)ch_val);
++      }
++    }
++    t.endWrite();
++    this->drawMaxLine(maxValue, TFT_GREEN);
++    this->drawMaxLine((int16_t)(total / SCREEN_WIDTH), TFT_ORANGE);
++    return;
++  }
++  #endif
+   #if !defined(MARAUDER_CARDPUTER) && !defined(MARAUDER_CARDPUTER_ADV)
+     int width = TFT_WIDTH;
+   #else
+@@ -5823,6 +6819,34 @@ void MenuFunctions::drawGraph(int16_t *values) {
+ }
+ 
+ void MenuFunctions::renderGraphUI(uint8_t scan_mode) {
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    auto& t = display_obj.tft;
++    t.setFreeFont(NULL);
++    t.setTextSize(1);
++    t.setTextWrap(false);
++    t.fillRect(0, 76, SCREEN_WIDTH, 26, TFT_BLACK);
++    if (scan_mode == WIFI_SCAN_CHAN_ANALYZER || scan_mode == BT_SCAN_ANALYZER) {
++      t.setTextColor(TFT_GREEN, TFT_BLACK);
++      t.setCursor(6, 79);
++      t.print(F("MAX"));
++      t.setTextColor(TFT_ORANGE, TFT_BLACK);
++      t.setCursor(36, 79);
++      t.print(F("AVG"));
++      if (scan_mode != BT_SCAN_ANALYZER) {
++        t.setTextColor(TFT_RED, TFT_BLACK);
++        t.setCursor(66, 79);
++        t.print(F("CH"));
++      }
++      t.setTextColor(0x8410, TFT_BLACK);
++      t.setCursor(124, 79);
++      t.print(scan_mode == BT_SCAN_ANALYZER ? F("BLE/100ms") : F("FRAMES/100ms"));
++      t.drawFastHLine(0, 100, SCREEN_WIDTH, 0x3186);
++    } else if (scan_mode == WIFI_SCAN_CHAN_ACT) {
++      wifi_scan_obj.drawChannelLine();
++      t.drawFastHLine(0, 100, SCREEN_WIDTH, 0x3186);
++    }
++    return;
++  #endif
+   display_obj.tft.setTextColor(TFT_WHITE, TFT_BLACK);
+   #ifdef MARAUDER_POOM
+     display_obj.tft.fillRect(0, STATUS_BAR_WIDTH, SCREEN_WIDTH,
+@@ -5903,15 +6927,55 @@ void MenuFunctions::changeMenu(Menu* menu, bool simple_change) {
+       previous_menu->buildKind != MenuBuildKind::EAGER)
+     lazy_menu_release_pending = previous_menu;
+ 
+-  current_menu->selected = 0;
+-  marquee_menu = nullptr;
+-  marquee_selected = 0xFFFF;
+-  marquee_rendered_offset = 0;
+-  marquee_max_offset = 0;
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    bool is_returning = (previous_menu == menu) || (menu == &mainMenu);
++    if (!is_returning && previous_menu) {
++      Menu* p = previous_menu->parentMenu;
++      for (uint8_t depth = 0; p != nullptr && depth < 16; depth++) {
++        if (p == menu) {
++          is_returning = true;
++          break;
++        }
++        p = p->parentMenu;
++      }
++    }
++
++    if (!is_returning) {
++      current_menu->selected = 0;
++    } else if (!current_menu->list || current_menu->list->size() == 0) {
++      current_menu->selected = 0;
++    } else if (current_menu->selected >= current_menu->list->size()) {
++      current_menu->selected = current_menu->list->size() - 1;
++    }
++
++    int start_idx = 0;
++    if (previous_menu == menu &&
++        current_menu->selected >= this->menu_start_index &&
++        current_menu->selected < this->menu_start_index + BUTTON_SCREEN_LIMIT) {
++      start_idx = this->menu_start_index;
++    } else if (current_menu->selected >= BUTTON_SCREEN_LIMIT) {
++      start_idx = current_menu->selected - (BUTTON_SCREEN_LIMIT - 1);
++    }
++
++    marquee_menu = nullptr;
++    marquee_selected = 0xFFFF;
++    marquee_rendered_offset = 0;
++    marquee_max_offset = 0;
+ 
+-  buildButtons(menu);
++    buildButtons(menu, start_idx);
+ 
+-  displayCurrentMenu();
++    displayCurrentMenu(start_idx);
++  #else
++    current_menu->selected = 0;
++    marquee_menu = nullptr;
++    marquee_selected = 0xFFFF;
++    marquee_rendered_offset = 0;
++    marquee_max_offset = 0;
++
++    buildButtons(menu);
++
++    displayCurrentMenu();
++  #endif
+ 
+   #ifdef HAS_SD
+     if (leaving_sd_browser)
+@@ -5962,6 +7026,9 @@ void MenuFunctions::buildButtons(Menu *menu, int starting_index, const char* but
  
      #if defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
        display_obj.key[i].setLabelDatum(BUTTON_PADDING - (KEY_W / 2), 4, ML_DATUM);
@@ -10548,7 +11739,7 @@ index 8b9bfe8..0bf477a 100644
      #else
        display_obj.key[i].setLabelDatum(BUTTON_PADDING - (KEY_W / 2), 2, ML_DATUM);
      #endif
-@@ -6020,33 +6735,47 @@ void MenuFunctions::displayCurrentMenu(int start_index)
+@@ -6020,33 +7087,47 @@ void MenuFunctions::displayCurrentMenu(int start_index)
            uint16_t setting_color = current_menu->list->get(i).selected ? TFT_GREEN : TFT_RED;
            display_obj.key[i - start_index].initButton(&display_obj.tft, KEY_X, KEY_Y + (i - start_index) * (KEY_H + KEY_SPACING_Y), KEY_W, KEY_H, TFT_BLACK, TFT_LIGHTGREY, setting_color, (char*)"", KEY_TEXTSIZE);
            display_obj.key[i - start_index].drawButton(false, this->menuLabelWindow(current_menu->list->get(i).name));
@@ -10616,7 +11807,7 @@ index 8b9bfe8..0bf477a 100644
  
        #endif
 diff --git a/esp32_marauder/MenuFunctions.h b/esp32_marauder/MenuFunctions.h
-index 5764a6b..0867d7f 100644
+index 5764a6b..107a2cb 100644
 --- a/esp32_marauder/MenuFunctions.h
 +++ b/esp32_marauder/MenuFunctions.h
 @@ -109,6 +109,8 @@ extern Settings settings_obj;
@@ -10638,7 +11829,17 @@ index 5764a6b..0867d7f 100644
    WIFI_SCANNER,
    WIFI_SNIFFER,
    WIFI_ATTACK,
-@@ -228,6 +233,10 @@ class MenuFunctions
+@@ -146,6 +151,9 @@ struct Menu {
+   Menu                * parentMenu = nullptr;
+   uint16_t               selected = 0;
+   MenuBuildKind          buildKind = MenuBuildKind::EAGER;
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    std::function<void()> backAction = nullptr;
++  #endif
+ };
+ 
+ 
+@@ -228,6 +236,10 @@ class MenuFunctions
      #ifdef HAS_GPS
        Menu gpsMenu;   // H4W9 Added GPS Menu option to Main Menu
      #endif
@@ -10649,11 +11850,496 @@ index 5764a6b..0867d7f 100644
      Menu badusbMenu;
      Menu deviceMenu;
  
+@@ -457,6 +469,9 @@ class MenuFunctions
+     void main(uint32_t currentTime);
+     void RunSetup();
+     void orientDisplay();
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      void drawDemiurgDockPublic();
++    #endif
+ };
+ 
+ 
+diff --git a/esp32_marauder/ReconMission.cpp b/esp32_marauder/ReconMission.cpp
+index 9117ed2..ee9a7d5 100644
+--- a/esp32_marauder/ReconMission.cpp
++++ b/esp32_marauder/ReconMission.cpp
+@@ -112,13 +112,19 @@ bool ReconMission::start(ReconMode mode) {
+   #ifdef HAS_SD
+     session_dir[0] = '\0';
+     if (sd_obj.supported) {
+-      SD.mkdir("/recon");
++      #ifdef DEMIURG_INTERNAL_FS
++      if (sd_obj.hasFreeSpace()) {
++      #endif
++      MARAUDER_FS.mkdir("/recon");
+       for (uint16_t index = 0; index < 10000; index++) {
+         snprintf(session_dir, sizeof(session_dir), "/recon/m%04u", index);
+-        if (!SD.exists(session_dir) && SD.mkdir(session_dir)) break;
++        if (!MARAUDER_FS.exists(session_dir) && MARAUDER_FS.mkdir(session_dir)) break;
+         session_dir[0] = '\0';
+       }
+       if (session_dir[0]) buffer_obj.setDirectory(session_dir);
++      #ifdef DEMIURG_INTERNAL_FS
++      }
++      #endif
+     }
+   #endif
+ 
+@@ -136,19 +142,19 @@ bool ReconMission::start(ReconMode mode) {
+     if (session_dir[0]) {
+       char file_name[36];
+       snprintf(file_name, sizeof(file_name), "%s/obs.rlog", session_dir);
+-      log_file = SD.open(file_name, FILE_WRITE);
++      log_file = MARAUDER_FS.open(file_name, FILE_WRITE);
+       if (log_file) {
+         const ReconLogHeader header;
+         log_file.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header));
+       }
+       snprintf(file_name, sizeof(file_name), "%s/probes.rlog", session_dir);
+-      probe_file = SD.open(file_name, FILE_WRITE);
++      probe_file = MARAUDER_FS.open(file_name, FILE_WRITE);
+       if (probe_file) {
+         const ReconProbeHeader header;
+         probe_file.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header));
+       }
+       snprintf(file_name, sizeof(file_name), "%s/relations.rlog", session_dir);
+-      relationship_file = SD.open(file_name, FILE_WRITE);
++      relationship_file = MARAUDER_FS.open(file_name, FILE_WRITE);
+       if (relationship_file) {
+         const ReconRelationshipHeader header;
+         relationship_file.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header));
+@@ -488,8 +494,8 @@ void ReconMission::writeManifest(bool complete) {
+     if (!session_dir[0]) return;
+     char path[40];
+     snprintf(path, sizeof(path), "%s/session.json", session_dir);
+-    SD.remove(path);
+-    File manifest = SD.open(path, FILE_WRITE);
++    MARAUDER_FS.remove(path);
++    File manifest = MARAUDER_FS.open(path, FILE_WRITE);
+     if (!manifest) return;
+     bool gps_fix = false;
+     #ifdef HAS_GPS
+diff --git a/esp32_marauder/SDInterface.cpp b/esp32_marauder/SDInterface.cpp
+index 8b89a2b..1695c6e 100644
+--- a/esp32_marauder/SDInterface.cpp
++++ b/esp32_marauder/SDInterface.cpp
+@@ -35,6 +35,16 @@ namespace {
+     return base == "/" ? "/" + child : base + "/" + child;
+   }
+ 
++  String normalizeFsPath(String path) {
++    if (path.length() == 0)
++      return "/";
++    if (!path.startsWith("/"))
++      path = "/" + path;
++    while (path.length() > 1 && path.endsWith("/"))
++      path.remove(path.length() - 1);
++    return path;
++  }
++
+   bool copyTree(
+     fs::FS& source,
+     const String& source_path,
+@@ -124,7 +134,33 @@ namespace {
+ #endif
+ 
+ bool SDInterface::initSD() {
+-  #ifdef HAS_SD
++  #ifdef DEMIURG_INTERNAL_FS
++    if (!LittleFS.begin(true, "/littlefs", 10, "storage")) {
++      Serial.println(F("Failed to mount LittleFS 'storage' partition"));
++      this->supported = false;
++      return false;
++    }
++
++    this->supported = true;
++    this->cardType = 0;
++    const size_t total = LittleFS.totalBytes();
++    const size_t used = LittleFS.usedBytes();
++    this->cardSizeMB = total / (1024 * 1024);
++    this->card_sz = String((unsigned long)this->cardSizeMB);
++
++    if (!LittleFS.exists("/SCRIPTS")) {
++      LittleFS.mkdir("/SCRIPTS");
++    }
++
++    if (this->sd_files == nullptr) {
++      this->sd_files = new LinkedList<String>();
++    }
++
++    Serial.printf("LittleFS 'storage' mounted: %u / %u bytes (%.2f MB free)\n",
++                  (unsigned)used, (unsigned)total,
++                  (double)(total > used ? total - used : 0) / (1024.0 * 1024.0));
++    return true;
++  #elif defined(HAS_SD)
+     String display_string = "";
+ 
+     #ifdef KIT
+@@ -208,20 +244,94 @@ bool SDInterface::initSD() {
+   #endif
+ }
+ 
++#ifdef DEMIURG_INTERNAL_FS
++size_t SDInterface::totalBytes() const {
++  return this->supported ? LittleFS.totalBytes() : 0;
++}
++
++size_t SDInterface::usedBytes() const {
++  return this->supported ? LittleFS.usedBytes() : 0;
++}
++
++size_t SDInterface::freeBytes() const {
++  if (!this->supported) return 0;
++  const size_t total = LittleFS.totalBytes();
++  const size_t used = LittleFS.usedBytes();
++  return total > used ? (total - used) : 0;
++}
++
++bool SDInterface::hasFreeSpace(size_t reserve) const {
++  return this->supported && this->freeBytes() > reserve;
++}
++
++bool SDInterface::removePathRecursive(String path) {
++  if (!this->supported) return false;
++  path = normalizeFsPath(path);
++  if (path == "/") return false;
++  return removeTree(MARAUDER_FS, path, false);
++}
++
++bool SDInterface::formatStorage() {
++  if (this->supported) {
++    LittleFS.end();
++    this->supported = false;
++  }
++  if (!LittleFS.format()) {
++    // Re-try mount even if format returned false
++    this->initSD();
++    return false;
++  }
++  this->notifyWrite();
++  return this->initSD();
++}
++
++void SDInterface::notifyRead() {
++  this->last_read_ms = millis();
++}
++
++void SDInterface::notifyWrite() {
++  this->last_write_ms = millis();
++}
++
++uint8_t SDInterface::getActivityState() const {
++  const uint32_t now = millis();
++  const uint32_t w = this->last_write_ms;
++  if (w != 0 && (now - w) < 600U) {
++    return 2; // Writing -> RED
++  }
++  const uint32_t r = this->last_read_ms;
++  if (r != 0 && (now - r) < 600U) {
++    return 1; // Reading -> GREEN
++  }
++  return 0; // Idle -> hidden
++}
++#endif
++
++fs::FS* SDInterface::getFS() {
++  return this->supported ? &MARAUDER_FS : nullptr;
++}
++
+ File SDInterface::getFile(String path) {
+   if (this->supported) {
+-    File file = SD.open(path, FILE_READ);
++    File file = MARAUDER_FS.open(normalizeFsPath(path), FILE_READ);
++    #ifdef DEMIURG_INTERNAL_FS
++      if (file) this->notifyRead();
++    #endif
+ 
+     //if (file)
+     return file;
+   }
++  return File();
+ }
+ 
+ bool SDInterface::removeFile(String file_path) {
+-  if (SD.remove(file_path))
+-    return true;
+-  else
+-    return false;
++  if (!this->supported) return false;
++  String p = normalizeFsPath(file_path);
++  bool ok = MARAUDER_FS.remove(p) || removeTree(MARAUDER_FS, p, false);
++  #ifdef DEMIURG_INTERNAL_FS
++    if (ok) this->notifyWrite();
++  #endif
++  return ok;
+ }
+ 
+ // GCOVR_EXCL_START -- requires mounted SPIFFS and SD filesystems.
+@@ -234,7 +344,7 @@ bool SDInterface::migrateSPIFFS(uint8_t operation, size_t& files_copied, size_t&
+   }
+ 
+   const String backup_path = "/spiffs";
+-  File backup = SD.open(backup_path);
++  File backup = MARAUDER_FS.open(backup_path);
+   bool valid_backup = backup && backup.isDirectory();
+   backup.close();
+ 
+@@ -243,7 +353,7 @@ bool SDInterface::migrateSPIFFS(uint8_t operation, size_t& files_copied, size_t&
+       error = 2;
+       return false;
+     }
+-    return copyTree(SD, backup_path, nullptr, "", files_copied, bytes_copied, error);
++    return copyTree(MARAUDER_FS, backup_path, nullptr, "", files_copied, bytes_copied, error);
+   }
+ 
+   if (operation == 2) {
+@@ -252,27 +362,27 @@ bool SDInterface::migrateSPIFFS(uint8_t operation, size_t& files_copied, size_t&
+       return false;
+     }
+     const String rollback_path = "/spiffs.restore-rollback";
+-    if (!removeTree(SD, rollback_path)) {
++    if (!removeTree(MARAUDER_FS, rollback_path)) {
+       error = 3;
+       return false;
+     }
+     size_t rollback_files = 0, rollback_bytes = 0;
+     uint8_t rollback_error = 0;
+-    if (!copyTree(SPIFFS, "/", &SD, rollback_path, rollback_files, rollback_bytes, rollback_error)) {
+-      removeTree(SD, rollback_path);
++    if (!copyTree(SPIFFS, "/", &MARAUDER_FS, rollback_path, rollback_files, rollback_bytes, rollback_error)) {
++      removeTree(MARAUDER_FS, rollback_path);
+       error = 3;
+       return false;
+     }
+     bool cleared = removeTree(SPIFFS, "/", true);
+-    if (cleared && copyTree(SD, backup_path, &SPIFFS, "/", files_copied, bytes_copied, error)) {
+-      removeTree(SD, rollback_path);
++    if (cleared && copyTree(MARAUDER_FS, backup_path, &SPIFFS, "/", files_copied, bytes_copied, error)) {
++      removeTree(MARAUDER_FS, rollback_path);
+       return true;
+     }
+     removeTree(SPIFFS, "/", true);
+     size_t recovered_files = 0, recovered_bytes = 0;
+     uint8_t recovery_error = 0;
+-    copyTree(SD, rollback_path, &SPIFFS, "/", recovered_files, recovered_bytes, recovery_error);
+-    removeTree(SD, rollback_path);
++    copyTree(MARAUDER_FS, rollback_path, &SPIFFS, "/", recovered_files, recovered_bytes, recovery_error);
++    removeTree(MARAUDER_FS, rollback_path);
+     error = 3;
+     return false;
+   }
+@@ -280,37 +390,41 @@ bool SDInterface::migrateSPIFFS(uint8_t operation, size_t& files_copied, size_t&
+   const String staging_path = "/spiffs.tmp";
+   const String previous_path = "/spiffs.previous";
+ 
+-  if (!removeTree(SD, staging_path) || !removeTree(SD, previous_path)) {
++  if (!removeTree(MARAUDER_FS, staging_path) || !removeTree(MARAUDER_FS, previous_path)) {
+     error = 3;
+     return false;
+   }
+ 
+-  if (!copyTree(SPIFFS, "/", &SD, staging_path, files_copied, bytes_copied, error)) {
+-    removeTree(SD, staging_path);
++  if (!copyTree(SPIFFS, "/", &MARAUDER_FS, staging_path, files_copied, bytes_copied, error)) {
++    removeTree(MARAUDER_FS, staging_path);
+     return false;
+   }
+ 
+-  if (SD.exists(backup_path) && !SD.rename(backup_path, previous_path)) {
+-    removeTree(SD, staging_path);
++  if (MARAUDER_FS.exists(backup_path) && !MARAUDER_FS.rename(backup_path, previous_path)) {
++    removeTree(MARAUDER_FS, staging_path);
+     error = 3;
+     return false;
+   }
+ 
+-  if (!SD.rename(staging_path, backup_path)) {
+-    if (SD.exists(previous_path))
+-      SD.rename(previous_path, backup_path);
++  if (!MARAUDER_FS.rename(staging_path, backup_path)) {
++    if (MARAUDER_FS.exists(previous_path))
++      MARAUDER_FS.rename(previous_path, backup_path);
+     error = 3;
+     return false;
+   }
+ 
+-  removeTree(SD, previous_path);
++  removeTree(MARAUDER_FS, previous_path);
+   return true;
+ }
+ // GCOVR_EXCL_STOP
+ 
+ void SDInterface::listDirToLinkedList(LinkedList<String>* file_names, String str_dir, String ext) {
+   if (this->supported) {
+-    File dir = SD.open(str_dir);
++    File dir = MARAUDER_FS.open(normalizeFsPath(str_dir));
++    if (!dir || !dir.isDirectory()) {
++      if (dir) dir.close();
++      return;
++    }
+     while (true)
+     {
+       File entry = dir.openNextFile();
+@@ -319,10 +433,13 @@ void SDInterface::listDirToLinkedList(LinkedList<String>* file_names, String str
+         break;
+       }
+ 
+-      if (entry.isDirectory())
++      if (entry.isDirectory()) {
++        entry.close();
+         continue;
++      }
+ 
+       String file_name = entry.name();
++      entry.close();
+       if (ext != "") {
+         if (file_name.endsWith(ext)) {
+           file_names->add(file_name);
+@@ -331,6 +448,7 @@ void SDInterface::listDirToLinkedList(LinkedList<String>* file_names, String str
+       else
+         file_names->add(file_name);
+     }
++    dir.close();
+   }
+ }
+ 
+@@ -338,9 +456,12 @@ bool SDInterface::listDirectory(String path, LinkedList<SDDirectoryEntry>* entri
+   if (!this->supported || entries == nullptr)
+     return false;
+ 
+-  File dir = SD.open(path);
++  #ifdef DEMIURG_INTERNAL_FS
++    this->notifyRead();
++  #endif
++  File dir = MARAUDER_FS.open(normalizeFsPath(path));
+   if (!dir || !dir.isDirectory()) {
+-    dir.close();
++    if (dir) dir.close();
+     return false;
+   }
+ 
+@@ -363,7 +484,14 @@ bool SDInterface::listDirectory(String path, LinkedList<SDDirectoryEntry>* entri
+ 
+ void SDInterface::listDir(String str_dir){
+   if (this->supported) {
+-    File dir = SD.open(str_dir);
++    #ifdef DEMIURG_INTERNAL_FS
++      this->notifyRead();
++    #endif
++    File dir = MARAUDER_FS.open(normalizeFsPath(str_dir));
++    if (!dir || !dir.isDirectory()) {
++      if (dir) dir.close();
++      return;
++    }
+     while (true)
+     {
+       File entry = dir.openNextFile();
+@@ -380,6 +508,7 @@ void SDInterface::listDir(String str_dir){
+       Serial.println(entry.size());
+       entry.close();
+     }
++    dir.close();
+   }
+ }
+ 
+@@ -397,7 +526,7 @@ void SDInterface::runUpdate(String file_name) {
+     display_obj.tft.println("Opening " + file_name + "...");
+   #endif
+ 
+-  File updateBin = SD.open(file_name);
++  File updateBin = MARAUDER_FS.open(normalizeFsPath(file_name));
+ 
+   if (updateBin) {
+     if(updateBin.isDirectory()){
+diff --git a/esp32_marauder/SDInterface.h b/esp32_marauder/SDInterface.h
+index a532302..ef92772 100644
+--- a/esp32_marauder/SDInterface.h
++++ b/esp32_marauder/SDInterface.h
+@@ -6,10 +6,16 @@
+ #include "configs.h"
+ 
+ #include "settings.h"
+-#ifdef HAS_C5_SD
++#if defined(HAS_C5_SD) || defined(DEMIURG_INTERNAL_FS)
+   #include "FS.h"
+ #endif
+-#include "SD.h"
++#ifdef DEMIURG_INTERNAL_FS
++  #include "LittleFS.h"
++  #define MARAUDER_FS LittleFS
++#else
++  #include "SD.h"
++  #define MARAUDER_FS SD
++#endif
+ #include "SPIFFS.h"
+ #ifdef HAS_C5_SD
+   #include "SPI.h"
+@@ -70,6 +76,21 @@ class SDInterface {
+   
+     bool initSD();
+ 
++    #ifdef DEMIURG_INTERNAL_FS
++      size_t totalBytes() const;
++      size_t usedBytes() const;
++      size_t freeBytes() const;
++      bool hasFreeSpace(size_t reserve = DEMIURG_FS_MIN_FREE_BYTES) const;
++      bool removePathRecursive(String path);
++      bool formatStorage();
++      void notifyRead();
++      void notifyWrite();
++      uint8_t getActivityState() const; // 0=idle, 1=read(green), 2=write(red)
++      volatile uint32_t last_read_ms = 0;
++      volatile uint32_t last_write_ms = 0;
++    #endif
++    fs::FS* getFS();
++
+     LinkedList<String>* sd_files;
+ 
+     void listDir(String str_dir);
 diff --git a/esp32_marauder/WiFiScan.cpp b/esp32_marauder/WiFiScan.cpp
-index c79255d..25a31d6 100644
+index c79255d..681e019 100644
 --- a/esp32_marauder/WiFiScan.cpp
 +++ b/esp32_marauder/WiFiScan.cpp
-@@ -2800,6 +2800,9 @@ void WiFiScan::StartScan(uint8_t scan_mode, uint16_t color) {
+@@ -15,6 +15,10 @@
+ #include "CensorText.h"
+ #include "lang_var.h"
+ #include <esp_ota_ops.h>
++#ifdef DEMIURG_MARAUDER_OVERRIDE
++  #include "MenuFunctions.h"
++  extern MenuFunctions menu_function_obj;
++#endif
+ 
+ #ifdef HAS_PSRAM
+   struct mac_addr* mac_history = nullptr;
+@@ -2008,7 +2012,7 @@ void WiFiScan::RunSetup() {
+ 
+   #ifdef HAS_SD
+     if (sd_obj.supported) {
+-      if (SD.exists("/wigle_api_name.txt")) {
++      if (MARAUDER_FS.exists("/wigle_api_name.txt")) {
+         String contents = "";
+         api_settings_file = sd_obj.getFile("/wigle_api_name.txt");
+         while (api_settings_file.available()) {
+@@ -2032,7 +2036,7 @@ void WiFiScan::RunSetup() {
+         api_settings_file.close();
+       }
+ 
+-      if (SD.exists("/wigle_api_token.txt")) {
++      if (MARAUDER_FS.exists("/wigle_api_token.txt")) {
+         String contents = "";
+         api_settings_file = sd_obj.getFile("/wigle_api_token.txt");
+         while (api_settings_file.available()) {
+@@ -2057,7 +2061,7 @@ void WiFiScan::RunSetup() {
+         api_settings_file.close();
+       }
+ 
+-      if (SD.exists("/wdg_key.txt")) {
++      if (MARAUDER_FS.exists("/wdg_key.txt")) {
+         String contents = "";
+         api_settings_file = sd_obj.getFile("/wdg_key.txt");
+         while (api_settings_file.available()) {
+@@ -2800,6 +2804,9 @@ void WiFiScan::StartScan(uint8_t scan_mode, uint16_t color) {
        digitalWrite(ACT_LED_PIN, LOW);
      #endif
      StopScan(scan_mode);
@@ -10663,46 +12349,290 @@ index c79255d..25a31d6 100644
    } else {
      #ifdef HAS_ACT_LED
        digitalWrite(ACT_LED_PIN, HIGH);
-@@ -3820,7 +3823,11 @@ void WiFiScan::startPcap(const char* file_name) {
-       sd_obj.supported ? &SD :
+@@ -3817,10 +3824,14 @@ void WiFiScan::startPcap(const char* file_name) {
+   buffer_obj.pcapOpen(
+     file_name,
+     #if defined(HAS_SD)
+-      sd_obj.supported ? &SD :
++      sd_obj.supported ? &MARAUDER_FS :
      #endif
      NULL,
 -    save_serial // Set with commandline options
-+    #ifdef DEMIURG_AUTO_SERIAL_STREAM
++    #if defined(DEMIURG_AUTO_SERIAL_STREAM) && !defined(DEMIURG_INTERNAL_FS)
 +      true
 +    #else
-+      save_serial // Set with commandline options
++      save_serial // Set with commandline options or Bridge toggle
 +    #endif
    );
  }
  
-@@ -3831,7 +3838,11 @@ void WiFiScan::startLog(const char* file_name) {
-       sd_obj.supported ? &SD :
+@@ -3828,10 +3839,14 @@ void WiFiScan::startLog(const char* file_name) {
+   buffer_obj.logOpen(
+     file_name,
+     #if defined(HAS_SD)
+-      sd_obj.supported ? &SD :
++      sd_obj.supported ? &MARAUDER_FS :
      #endif
      NULL,
 -    save_serial // Set with commandline options
-+    #ifdef DEMIURG_AUTO_SERIAL_STREAM
++    #if defined(DEMIURG_AUTO_SERIAL_STREAM) && !defined(DEMIURG_INTERNAL_FS)
 +      true
 +    #else
-+      save_serial // Set with commandline options
++      save_serial // Set with commandline options or Bridge toggle
 +    #endif
    );
  }
  
-@@ -3842,7 +3853,11 @@ void WiFiScan::startGPX(const char* file_name) {
-       sd_obj.supported ? &SD :
+@@ -3839,10 +3854,14 @@ void WiFiScan::startGPX(const char* file_name) {
+   buffer_obj.gpxOpen(
+     file_name,
+     #if defined(HAS_SD)
+-      sd_obj.supported ? &SD :
++      sd_obj.supported ? &MARAUDER_FS :
      #endif
      NULL,
 -    save_serial // Set with commandline options
-+    #ifdef DEMIURG_AUTO_SERIAL_STREAM
++    #if defined(DEMIURG_AUTO_SERIAL_STREAM) && !defined(DEMIURG_INTERNAL_FS)
 +      true
 +    #else
-+      save_serial // Set with commandline options
++      save_serial // Set with commandline options or Bridge toggle
 +    #endif
    );
  }
  
-@@ -4632,7 +4647,229 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
+@@ -3864,6 +3883,189 @@ void WiFiScan::setupScanDisplayArea(uint16_t background, uint16_t color) {
+   #endif
+ }
+ 
++#ifdef DEMIURG_MARAUDER_OVERRIDE
++void WiFiScan::setupDemiurgSnifferUI(const char* title, const char* wait_l1, const char* wait_l2) {
++  #ifdef HAS_SCREEN
++    this->demiurg_sniffer_pkts = 0;
++    this->demiurg_sniffer_hop = true;
++    this->demiurg_sniffer_last_bar_ms = 0;
++    this->demiurg_sniffer_last_ch = 0xFF;
++    this->demiurg_sniffer_last_hop = !this->demiurg_sniffer_hop;
++    this->demiurg_sniffer_last_pkts = 0xFFFFFFFF;
++
++    if (display_obj.display_buffer) display_obj.display_buffer->clear();
++    #ifdef SCREEN_BUFFER
++      if (display_obj.screen_buffer) display_obj.screen_buffer->clear();
++    #endif
++    display_obj.demiurg_sniffer_waiting = true;
++
++    auto& t = display_obj.tft;
++    t.fillScreen(TFT_BLACK);
++    menu_function_obj.drawStatusBar();
++    display_obj.updateBanner(title);
++
++    // Hint bar above permanent 4-button dock (y = 252..264)
++    t.setFreeFont(NULL);
++    t.setTextSize(1);
++    t.setTextWrap(false);
++    t.drawFastHLine(0, 252, SCREEN_WIDTH, 0x3186);
++    t.setTextColor(0x8410, TFT_BLACK);
++    t.setCursor(6, 255);
++    t.print(F("UP/DN:CHAN"));
++    t.setCursor(148, 255);
++    t.print(F("ENT:HOP ON/OFF"));
++
++    menu_function_obj.drawDemiurgDockPublic();
++    this->updateDemiurgSnifferBar(true);
++
++    // Clear informative waiting state until first frame arrives
++    if (wait_l1) {
++      t.setTextColor(TFT_CYAN, TFT_BLACK);
++      t.setCursor(8, 108);
++      t.print(wait_l1);
++    }
++    if (wait_l2) {
++      t.setTextColor(0x8410, TFT_BLACK);
++      t.setCursor(8, 124);
++      t.print(wait_l2);
++    }
++    t.setTextColor(0x52AA, TFT_BLACK);
++    t.setCursor(8, 148);
++    t.print(F("PCAP auto-streams to USB Bridge"));
++    t.setCursor(8, 162);
++    t.print(F("Press BACK to stop & exit."));
++  #endif
++}
++
++void WiFiScan::updateDemiurgSnifferBar(bool force) {
++  #ifdef HAS_SCREEN
++    const uint32_t now = millis();
++    uint32_t cur_pkts = this->demiurg_sniffer_pkts;
++    if (this->currentScanMode == WIFI_SCAN_RAW_CAPTURE) {
++      cur_pkts = this->mgmt_frames + this->data_frames;
++    } else if (this->currentScanMode == WIFI_SCAN_EAPOL) {
++      cur_pkts = this->eapol_frames;
++    }
++
++    if (!force &&
++        this->set_channel == this->demiurg_sniffer_last_ch &&
++        this->demiurg_sniffer_hop == this->demiurg_sniffer_last_hop &&
++        cur_pkts == this->demiurg_sniffer_last_pkts &&
++        (now - this->demiurg_sniffer_last_bar_ms < 500)) {
++      return;
++    }
++    this->demiurg_sniffer_last_bar_ms = now;
++    this->demiurg_sniffer_last_ch = this->set_channel;
++    this->demiurg_sniffer_last_hop = this->demiurg_sniffer_hop;
++    this->demiurg_sniffer_last_pkts = cur_pkts;
++
++    auto& t = display_obj.tft;
++    t.setFreeFont(NULL);
++    t.setTextSize(1);
++    t.setTextWrap(false);
++    t.fillRect(0, 52, SCREEN_WIDTH, 23, TFT_BLACK);
++
++    const bool is5g = (this->set_channel > 14);
++    t.setTextColor(is5g ? TFT_MAGENTA : TFT_CYAN, TFT_BLACK);
++    t.setCursor(6, 58);
++    t.printf("CH %u (%s)", (unsigned)this->set_channel, is5g ? "5G" : "2.4G");
++
++    // HOP status pill
++    const uint16_t hop_bg = this->demiurg_sniffer_hop ? 0x0320 : 0x4180;
++    const uint16_t hop_bd = this->demiurg_sniffer_hop ? TFT_GREEN : 0xFD20;
++    t.fillRoundRect(92, 54, 52, 15, 3, hop_bg);
++    t.drawRoundRect(92, 54, 52, 15, 3, hop_bd);
++    t.setTextColor(TFT_WHITE, hop_bg);
++    t.setCursor(98, 58);
++    t.print(this->demiurg_sniffer_hop ? F("HOP:ON") : F("HOP:NO"));
++
++    // Right-side live counter
++    char cbuf[20];
++    uint16_t cnt_col = 0xDEFB;
++    if (this->currentScanMode == WIFI_SCAN_PROBE) {
++      snprintf(cbuf, sizeof(cbuf), "P:%lu S:%u", (unsigned long)cur_pkts,
++               (unsigned)(probe_req_ssids ? probe_req_ssids->size() : 0));
++      cnt_col = cur_pkts > 0 ? TFT_GREEN : 0x8410;
++    } else if (this->currentScanMode == WIFI_SCAN_DEAUTH) {
++      snprintf(cbuf, sizeof(cbuf), "DEAUTH %lu", (unsigned long)cur_pkts);
++      cnt_col = cur_pkts > 0 ? TFT_RED : 0x8410;
++    } else if (this->currentScanMode == WIFI_SCAN_EAPOL) {
++      snprintf(cbuf, sizeof(cbuf), "EAPOL %lu", (unsigned long)cur_pkts);
++      cnt_col = cur_pkts > 0 ? TFT_GREEN : 0x8410;
++    } else if (this->currentScanMode == WIFI_SCAN_AP) {
++      snprintf(cbuf, sizeof(cbuf), "BCN %lu", (unsigned long)cur_pkts);
++      cnt_col = cur_pkts > 0 ? TFT_CYAN : 0x8410;
++    } else if (this->currentScanMode == WIFI_SCAN_AP_STA) {
++      snprintf(cbuf, sizeof(cbuf), "AP:%u ST:%u",
++               (unsigned)(access_points ? access_points->size() : 0),
++               (unsigned)(stations ? stations->size() : 0));
++      cnt_col = TFT_GREEN;
++    } else if (this->currentScanMode == WIFI_SCAN_PINESCAN) {
++      size_t n = this->getPineScanCount();
++      snprintf(cbuf, sizeof(cbuf), "PINE %u", (unsigned)n);
++      cnt_col = n > 0 ? TFT_YELLOW : 0x8410;
++    } else if (this->currentScanMode == WIFI_SCAN_MULTISSID) {
++      size_t n = this->getMultiSSIDCount();
++      snprintf(cbuf, sizeof(cbuf), "MULTI %u", (unsigned)n);
++      cnt_col = n > 0 ? TFT_ORANGE : 0x8410;
++    } else if (this->currentScanMode == WIFI_SCAN_CHAN_ACT) {
++      #ifdef HAS_DUAL_BAND
++        const uint8_t max_page = max((uint8_t)1, (uint8_t)((DUAL_BAND_CHANNELS + CHAN_PER_PAGE - 1) / CHAN_PER_PAGE));
++      #else
++        const uint8_t max_page = max((uint8_t)1, (uint8_t)((MAX_CHANNEL + CHAN_PER_PAGE - 1) / CHAN_PER_PAGE));
++      #endif
++      snprintf(cbuf, sizeof(cbuf), "PG %u/%u", (unsigned)this->activity_page, (unsigned)max_page);
++      cnt_col = TFT_YELLOW;
++    } else if (this->currentScanMode == WIFI_PACKET_MONITOR) {
++      snprintf(cbuf, sizeof(cbuf), "B:%d D:%d", num_beacon, num_deauth);
++      cnt_col = TFT_GREEN;
++    } else if (this->currentScanMode == WIFI_SCAN_CHAN_ANALYZER) {
++      snprintf(cbuf, sizeof(cbuf), "LIVE CH");
++      cnt_col = TFT_CYAN;
++    } else if (this->currentScanMode == WIFI_SCAN_DETECT_FOLLOW) {
++      snprintf(cbuf, sizeof(cbuf), "WIFI+BLE");
++      cnt_col = TFT_MAGENTA;
++    } else if (this->currentScanMode == WIFI_SCAN_SIG_STREN || this->currentScanMode == BT_SCAN_FOX_HUNT) {
++      snprintf(cbuf, sizeof(cbuf), "FOX HUNT");
++      cnt_col = TFT_CYAN;
++    } else {
++      snprintf(cbuf, sizeof(cbuf), "PKT %lu", (unsigned long)cur_pkts);
++      cnt_col = cur_pkts > 0 ? TFT_YELLOW : 0x8410;
++    }
++    const int16_t cw = (int16_t)strlen(cbuf) * 6;
++    t.setTextColor(cnt_col, TFT_BLACK);
++    t.setCursor(max(148, (int)(SCREEN_WIDTH - cw - 6)), 58);
++    t.print(cbuf);
++
++    t.drawFastHLine(0, 74, SCREEN_WIDTH, 0x3186);
++  #endif
++}
++
++void WiFiScan::stepDemiurgSnifferChannel(int delta) {
++  this->demiurg_sniffer_hop = false;
++  #ifdef HAS_DUAL_BAND
++    int idx = (int)this->dual_band_channel_index + delta;
++    if (idx < 0) idx = DUAL_BAND_CHANNELS - 1;
++    if (idx >= DUAL_BAND_CHANNELS) idx = 0;
++    this->dual_band_channel_index = (uint8_t)idx;
++    this->set_channel = this->dual_band_channels[this->dual_band_channel_index];
++  #else
++    int ch = (int)this->set_channel + delta;
++    if (ch < 1) ch = MAX_CHANNEL;
++    if (ch > MAX_CHANNEL) ch = 1;
++    this->set_channel = (uint8_t)ch;
++  #endif
++  this->changeChannel(this->set_channel);
++  this->updateDemiurgSnifferBar(true);
++}
++
++void WiFiScan::toggleDemiurgSnifferHop() {
++  this->demiurg_sniffer_hop = !this->demiurg_sniffer_hop;
++  this->channel_hop = this->demiurg_sniffer_hop;
++  this->updateDemiurgSnifferBar(true);
++}
++#endif
++
+ void WiFiScan::writeNetworkInfo() {
+   buffer_obj.append("\nSSID: " + (String)this->connected_network);
+   buffer_obj.append("\nIP address: ");
+@@ -4414,19 +4616,31 @@ void WiFiScan::RunAPScan(uint8_t scan_mode, uint16_t color) {
+ 
+   this->setLEDMode(MODE_SNIFF);
+   #ifdef HAS_SCREEN
+-    this->setupScanDisplayArea(TFT_BLACK, color);
+-    if (scan_mode != WIFI_SCAN_AP_STA)
+-      display_obj.tft.setTextColor(TFT_WHITE, color);
+-    else
+-      display_obj.tft.setTextColor(TFT_BLACK, color);
+-    #ifdef HAS_FULL_SCREEN
+-      display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-      if (scan_mode != WIFI_SCAN_AP_STA)
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      if (scan_mode == WIFI_SCAN_AP_STA) {
++        this->setupDemiurgSnifferUI("SCAN AP / STA", "Scanning APs & client stations", "Sweeping 2.4G & 5G channels...");
++      } else {
++        this->setupScanDisplayArea(TFT_BLACK, color);
++        display_obj.tft.setTextColor(TFT_WHITE, color);
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+         display_obj.tft.drawCentreString(text_table4[44],SCREEN_WIDTH / 2,16,2);
++        this->prepareScanStage(TFT_GREEN, TFT_BLACK);
++      }
++    #else
++      this->setupScanDisplayArea(TFT_BLACK, color);
++      if (scan_mode != WIFI_SCAN_AP_STA)
++        display_obj.tft.setTextColor(TFT_WHITE, color);
+       else
+-        display_obj.tft.drawCentreString("Scan AP/STA",SCREEN_WIDTH / 2,16,2);
++        display_obj.tft.setTextColor(TFT_BLACK, color);
++      #ifdef HAS_FULL_SCREEN
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++        if (scan_mode != WIFI_SCAN_AP_STA)
++          display_obj.tft.drawCentreString(text_table4[44],SCREEN_WIDTH / 2,16,2);
++        else
++          display_obj.tft.drawCentreString("Scan AP/STA",SCREEN_WIDTH / 2,16,2);
++      #endif
++      this->prepareScanStage(TFT_GREEN, TFT_BLACK);
+     #endif
+-    this->prepareScanStage(TFT_GREEN, TFT_BLACK);
+   #endif
+ 
+   delete access_points;
+@@ -4632,7 +4846,229 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
      if (display) {
        //Serial.println(F("Refreshing GPS Data on screen..."));
        #ifdef HAS_SCREEN
@@ -10933,7 +12863,7 @@ index c79255d..25a31d6 100644
          display_obj.tft.setTextWrap(false);
          display_obj.tft.setFreeFont(NULL);
          display_obj.tft.setTextSize(1);
-@@ -4726,6 +4963,7 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
+@@ -4726,6 +5162,7 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
            display_obj.tft.println("  Alt: " + String(gps_obj.getAlt()));
            display_obj.tft.println("  D/T: " + gps_obj.getDatetime());
          }
@@ -10941,7 +12871,7 @@ index c79255d..25a31d6 100644
        #endif
  
        // Display to serial
-@@ -4743,6 +4981,15 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
+@@ -4743,6 +5180,15 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
        Serial.println("  Lon: " + gps_obj.getLon());
        Serial.println("  Alt: " + (String)gps_obj.getAlt());
        Serial.println("  D/T: " + gps_obj.getDatetime());
@@ -10957,7 +12887,7 @@ index c79255d..25a31d6 100644
        if (tracker && !poi) {
          Serial.println(" Dist: " + String(this->gps_tracker_stats.distanceMeters(), 1) + " m");
          Serial.println(" Speed: " + String(this->gps_tracker_stats.speedMetersPerSecond() * 3.6f, 1) + " km/h");
-@@ -4757,6 +5004,61 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
+@@ -4757,6 +5203,61 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
  
  void WiFiScan::RunGPSNmea() {
    #ifdef HAS_GPS
@@ -11019,7 +12949,1211 @@ index c79255d..25a31d6 100644
      LinkedList<nmea_sentence_t> *buffer=gps_obj.get_queue();
      bool queue_enabled=gps_obj.queue_enabled();
  
-@@ -13162,7 +13464,12 @@ void WiFiScan::main(uint32_t currentTime)
+@@ -5015,16 +5516,30 @@ void WiFiScan::RunInfo() {
+ 
+   #if defined(HAS_SD)
+     if (sd_obj.supported) {
+-      #ifdef HAS_SCREEN
+-        display_obj.tft.println(text_table4[28]);
+-        display_obj.tft.print(text_table4[29]);
+-        display_obj.tft.print(sd_obj.card_sz);
+-        display_obj.tft.println("MB");
++      #ifdef DEMIURG_INTERNAL_FS
++        const float used_mb = (float)sd_obj.usedBytes() / (1024.0f * 1024.0f);
++        const float total_mb = (float)sd_obj.totalBytes() / (1024.0f * 1024.0f);
++        const int free_pct = sd_obj.totalBytes() > 0 ? (int)((sd_obj.freeBytes() * 100ULL) / sd_obj.totalBytes()) : 0;
++        char fs_line[48];
++        snprintf(fs_line, sizeof(fs_line), "Flash: %.2f/%.1fMB (%d%% free)", used_mb, total_mb, free_pct);
++        #ifdef HAS_SCREEN
++          display_obj.tft.println(F("Storage: LittleFS"));
++          display_obj.tft.println(fs_line);
++        #endif
++        Serial.println(F("Storage: Internal LittleFS"));
++        Serial.println(fs_line);
++      #else
++        #ifdef HAS_SCREEN
++          display_obj.tft.println(text_table4[28]);
++          display_obj.tft.print(text_table4[29]);
++          display_obj.tft.print(sd_obj.card_sz);
++          display_obj.tft.println("MB");
++        #endif
++        Serial.println(text_table4[28]);
++        Serial.print(text_table4[29]);
++        Serial.print(sd_obj.card_sz);
++        Serial.println("MB");
+       #endif
+-      Serial.println(text_table4[28]);
+-      Serial.print(text_table4[29]);
+-      Serial.print(sd_obj.card_sz);
+-      Serial.println("MB");
+     } else {
+       #ifdef HAS_SCREEN
+         display_obj.tft.println(text_table4[30]);
+@@ -5123,59 +5638,79 @@ void WiFiScan::RunPacketMonitor(uint8_t scan_mode, uint16_t color) {
+       this->prepareScanStage(TFT_GREEN, TFT_BLACK);
+     }
+   #elif defined(HAS_ILI9341)
+-    if ((scan_mode != WIFI_SCAN_PACKET_RATE) &&
+-        (scan_mode != WIFI_SCAN_CHAN_ANALYZER) &&
+-        (scan_mode != WIFI_SCAN_CHAN_ACT)) {
+-      #ifdef HAS_SCREEN
+-        display_obj.init();
+-        display_obj.tft.setRotation(SCREEN_ORIENTATION);
+-        display_obj.tft.fillScreen(TFT_BLACK);
+-      #endif
+-    
+-      #ifdef HAS_SCREEN
+-        #ifndef HAS_CYD_TOUCH
+-          display_obj.setCalData(false);
+-        #else
+-          //display_obj.touchscreen.setRotation(SCREEN_ORIENTATION);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      if (scan_mode == WIFI_PACKET_MONITOR) {
++        this->drawPacketMonitorControls();
++        this->drawPacketMonitorGraphs();
++      } else if (scan_mode == WIFI_SCAN_CHAN_ANALYZER) {
++        this->setupDemiurgSnifferUI("CHAN ANALYZER", nullptr, nullptr);
++      } else if (scan_mode == WIFI_SCAN_CHAN_ACT) {
++        this->setupDemiurgSnifferUI("CHAN SUMMARY", nullptr, nullptr);
++        display_obj.tft.fillRect(0, 253, SCREEN_WIDTH, 12, TFT_BLACK);
++        display_obj.tft.setTextColor(0x8410, TFT_BLACK);
++        display_obj.tft.setCursor(6, 255);
++        display_obj.tft.print(F("UP/DN:PAGE"));
++        display_obj.tft.setCursor(164, 255);
++        display_obj.tft.print(F("ENT:CLEAR"));
++        this->drawChannelLine();
++      } else if (scan_mode == WIFI_SCAN_PACKET_RATE) {
++        this->setupDemiurgSnifferUI("PACKET COUNT", "Counting selected AP/STA pkts", "Run Scan APs + Select if empty");
++      }
++    #else
++      if ((scan_mode != WIFI_SCAN_PACKET_RATE) &&
++          (scan_mode != WIFI_SCAN_CHAN_ANALYZER) &&
++          (scan_mode != WIFI_SCAN_CHAN_ACT)) {
++        #ifdef HAS_SCREEN
++          display_obj.init();
++          display_obj.tft.setRotation(SCREEN_ORIENTATION);
++          display_obj.tft.fillScreen(TFT_BLACK);
+         #endif
+       
+-        //display_obj.tft.setFreeFont(1);
++        #ifdef HAS_SCREEN
++          #ifndef HAS_CYD_TOUCH
++            display_obj.setCalData(false);
++          #else
++            //display_obj.touchscreen.setRotation(SCREEN_ORIENTATION);
++          #endif
++        
++          //display_obj.tft.setFreeFont(1);
++          display_obj.tft.setFreeFont(NULL);
++          display_obj.tft.setTextSize(1);
++          delay(10);
++        
++          this->drawPacketMonitorControls();
++          this->drawPacketMonitorGraphs();
++        #endif
++      }
++      else {
++        this->setupScanDisplayArea(TFT_WHITE, color);
++        #ifdef HAS_FULL_SCREEN
++          display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++          if (scan_mode == WIFI_PACKET_MONITOR)
++            display_obj.tft.drawCentreString(text_table1[45],SCREEN_WIDTH / 2,16,2);
++          else if (scan_mode == WIFI_SCAN_CHAN_ANALYZER) {
++            display_obj.tft.setTextColor(TFT_BLACK, color);
++            display_obj.tft.drawCentreString("Channel Analyzer", SCREEN_WIDTH / 2, 16, 2);
++          }
++          else if (scan_mode == WIFI_SCAN_CHAN_ACT) {
++            display_obj.tft.setTextColor(TFT_BLACK, color);
++            display_obj.tft.drawCentreString("Channel Summary", SCREEN_WIDTH / 2, 16, 2);
++            this->drawChannelLine();
++          }
++          else if (scan_mode == WIFI_SCAN_PACKET_RATE) {
++            display_obj.tft.drawCentreString("Packet Rate", SCREEN_WIDTH / 2, 16, 2);
++          }
++        #endif
++
++        // Setup up portrait analyzer buttons
+         display_obj.tft.setFreeFont(NULL);
+         display_obj.tft.setTextSize(1);
+-        delay(10);
+-      
+-        this->drawPacketMonitorControls();
+-        this->drawPacketMonitorGraphs();
+-      #endif
+-    }
+-    else {
+-      this->setupScanDisplayArea(TFT_WHITE, color);
+-      #ifdef HAS_FULL_SCREEN
+-        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-        if (scan_mode == WIFI_PACKET_MONITOR)
+-          display_obj.tft.drawCentreString(text_table1[45],SCREEN_WIDTH / 2,16,2);
+-        else if (scan_mode == WIFI_SCAN_CHAN_ANALYZER) {
+-          display_obj.tft.setTextColor(TFT_BLACK, color);
+-          display_obj.tft.drawCentreString("Channel Analyzer", SCREEN_WIDTH / 2, 16, 2);
+-        }
+-        else if (scan_mode == WIFI_SCAN_CHAN_ACT) {
+-          display_obj.tft.setTextColor(TFT_BLACK, color);
+-          display_obj.tft.drawCentreString("Channel Summary", SCREEN_WIDTH / 2, 16, 2);
+-          this->drawChannelLine();
+-        }
+-        else if (scan_mode == WIFI_SCAN_PACKET_RATE) {
+-          display_obj.tft.drawCentreString("Packet Rate", SCREEN_WIDTH / 2, 16, 2);
+-        }
+-      #endif
+-
+-      // Setup up portrait analyzer buttons
+-      display_obj.tft.setFreeFont(NULL);
+-      display_obj.tft.setTextSize(1);
+-      display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
+-      //display_obj.setupScrollArea(display_obj.TOP_FIXED_AREA_2, BOT_FIXED_AREA);
+-      display_obj.tftDrawChannelScaleButtons(set_channel, false);
+-      display_obj.tftDrawExitScaleButtons(false);
+-    }
++        display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
++        //display_obj.setupScrollArea(display_obj.TOP_FIXED_AREA_2, BOT_FIXED_AREA);
++        display_obj.tftDrawChannelScaleButtons(set_channel, false);
++        display_obj.tftDrawExitScaleButtons(false);
++      }
++    #endif
+   #else // Non touch
+     #ifdef HAS_SCREEN
+       this->setupScanDisplayArea(TFT_WHITE, color);
+@@ -5278,15 +5813,19 @@ void WiFiScan::RunEapolScan(uint8_t scan_mode, uint16_t color) {
+     startPcap("eapol");
+     
+     #ifdef HAS_SCREEN
+-      this->setupScanDisplayArea(TFT_WHITE, color);
+-      #ifdef HAS_FULL_SCREEN
+-        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-        display_obj.tft.drawCentreString("EAPOL Sniff",SCREEN_WIDTH / 2,16,2);
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++        this->setupDemiurgSnifferUI("EAPOL / PMKID", "Listening for WPA handshakes", "Waiting for client re-auth...");
++      #else
++        this->setupScanDisplayArea(TFT_WHITE, color);
++        #ifdef HAS_FULL_SCREEN
++          display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++          display_obj.tft.drawCentreString("EAPOL Sniff",SCREEN_WIDTH / 2,16,2);
++        #endif
++        display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
++        display_obj.tftDrawChannelScaleButtons(set_channel, false);
++        display_obj.tftDrawExitScaleButtons(false);
++        display_obj.tftDrawChanHopButton(false, settings_obj.loadSetting<bool>("ChanHop"));
+       #endif
+-      display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
+-      display_obj.tftDrawChannelScaleButtons(set_channel, false);
+-      display_obj.tftDrawExitScaleButtons(false);
+-      display_obj.tftDrawChanHopButton(false, settings_obj.loadSetting<bool>("ChanHop"));
+     #endif
+ //  #endif
+ 
+@@ -5328,12 +5867,16 @@ void WiFiScan::RunPineScan(uint8_t scan_mode, uint16_t color) {
+   #endif*/
+   
+   #ifdef HAS_SCREEN
+-    this->setupScanDisplayArea(TFT_BLACK, color);
+-    #ifdef HAS_FULL_SCREEN
+-      display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-      display_obj.tft.drawCentreString(text_table4[48],SCREEN_WIDTH / 2,16,2);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      this->setupDemiurgSnifferUI("PINESCAN", "Detecting WiFi Pineapple APs", "Watching multi-SSID spoof MACs");
++    #else
++      this->setupScanDisplayArea(TFT_BLACK, color);
++      #ifdef HAS_FULL_SCREEN
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++        display_obj.tft.drawCentreString(text_table4[48],SCREEN_WIDTH / 2,16,2);
++      #endif
++      this->prepareScanStage(TFT_RED, TFT_BLACK);
+     #endif
+-    this->prepareScanStage(TFT_RED, TFT_BLACK);
+   #endif
+   
+   esp_wifi_init(&cfg2);
+@@ -5364,12 +5907,16 @@ void WiFiScan::RunMultiSSIDScan(uint8_t scan_mode, uint16_t color) {
+   this->setLEDMode(MODE_SNIFF);
+   
+   #ifdef HAS_SCREEN
+-    this->setupScanDisplayArea(TFT_BLACK, color);
+-    #ifdef HAS_FULL_SCREEN
+-      display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-      display_obj.tft.drawCentreString(text_table4[49],SCREEN_WIDTH / 2,16,2);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      this->setupDemiurgSnifferUI("MULTISSID", "Detecting multi-SSID broadcasts", "Watching shared-BSSID beacons");
++    #else
++      this->setupScanDisplayArea(TFT_BLACK, color);
++      #ifdef HAS_FULL_SCREEN
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++        display_obj.tft.drawCentreString(text_table4[49],SCREEN_WIDTH / 2,16,2);
++      #endif
++      this->prepareScanStage(TFT_BLUE, TFT_BLACK);
+     #endif
+-    this->prepareScanStage(TFT_BLUE, TFT_BLACK);
+   #endif
+   
+   esp_wifi_init(&cfg2);
+@@ -5389,12 +5936,16 @@ void WiFiScan::RunPwnScan(uint8_t scan_mode, uint16_t color) {
+   this->setLEDMode(MODE_SNIFF);
+ 
+   #ifdef HAS_SCREEN
+-    this->setupScanDisplayArea(TFT_WHITE, color);
+-    #ifdef HAS_FULL_SCREEN
+-      display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-      display_obj.tft.drawCentreString(text_table4[37],SCREEN_WIDTH / 2,16,2);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      this->setupDemiurgSnifferUI("PWNAGOTCHI", "Listening for Pwnagotchi peers", "Watching DE:AD:BE:EF:DE:AD bcn");
++    #else
++      this->setupScanDisplayArea(TFT_WHITE, color);
++      #ifdef HAS_FULL_SCREEN
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++        display_obj.tft.drawCentreString(text_table4[37],SCREEN_WIDTH / 2,16,2);
++      #endif
++      this->prepareScanStage(TFT_GREEN, TFT_BLACK);
+     #endif
+-    this->prepareScanStage(TFT_GREEN, TFT_BLACK);
+   #endif
+   
+   esp_wifi_init(&cfg2);
+@@ -6614,14 +7165,21 @@ void WiFiScan::drawWardriveGeofenceBadge() {
+ 
+ void WiFiScan::openPoiFile() {
+   #if defined(HAS_GPS) && defined(HAS_SD)
++    if (!sd_obj.supported) return;
++    #ifdef DEMIURG_INTERNAL_FS
++      if (!sd_obj.hasFreeSpace()) return;
++    #endif
+     int fileIndex = 0;
+-    while (SD.exists("/wardrive_poi_" + String(fileIndex) + ".gpx"))
++    while (MARAUDER_FS.exists("/wardrive_poi_" + String(fileIndex) + ".gpx"))
+       fileIndex++;
+     poiFileName = "/wardrive_poi_" + String(fileIndex) + ".gpx";
+-    poiFile = SD.open(poiFileName, FILE_WRITE);
++    poiFile = MARAUDER_FS.open(poiFileName, FILE_WRITE);
+     if (poiFile) {
+       poiFile.print("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"ESP32Marauder\">\n");
+       poiFile.close();
++      #ifdef DEMIURG_INTERNAL_FS
++        sd_obj.notifyWrite();
++      #endif
+       poiFileOpen = true;
+       poiCount = 0;
+     } 
+@@ -6632,10 +7190,13 @@ void WiFiScan::closePoiFile() {
+   #if defined(HAS_GPS) && defined(HAS_SD)
+     if (poiFileOpen) {
+       if (poiCount > 0) {
+-        poiFile = SD.open(poiFileName, FILE_APPEND);
++        poiFile = MARAUDER_FS.open(poiFileName, FILE_APPEND);
+         if (poiFile) {
+           poiFile.print("</gpx>\n");
+           poiFile.close();
++          #ifdef DEMIURG_INTERNAL_FS
++            sd_obj.notifyWrite();
++          #endif
+         }
+       } else {
+         sd_obj.removeFile(poiFileName);
+@@ -6668,7 +7229,7 @@ void WiFiScan::tagPOI(const char* label) {
+     datetime.replace(" ", "T");
+     datetime += "Z";
+ 
+-    poiFile = SD.open(poiFileName, FILE_APPEND);
++    poiFile = MARAUDER_FS.open(poiFileName, FILE_APPEND);
+     if (poiFile) {
+       poiFile.print("  <wpt lat=\"" + gps_obj.getLat() + "\" lon=\"" + gps_obj.getLon() + "\">\n");
+       poiFile.print("    <ele>" + String(gps_obj.getAlt(), 2) + "</ele>\n");
+@@ -6676,6 +7237,9 @@ void WiFiScan::tagPOI(const char* label) {
+       poiFile.print("    <name>" + poiLabel + "</name>\n");
+       poiFile.print("  </wpt>\n");
+       poiFile.close();
++      #ifdef DEMIURG_INTERNAL_FS
++        sd_obj.notifyWrite();
++      #endif
+     }
+     Serial.println("POI tagged: " + poiLabel + " (" + gps_obj.getLat() + ", " + gps_obj.getLon() + ")");
+   #endif
+@@ -6892,27 +7456,40 @@ void WiFiScan::RunBeaconScan(uint8_t scan_mode, uint16_t color) {
+   this->setLEDMode(MODE_SNIFF);
+   
+   #ifdef HAS_SCREEN
+-    this->setupScanDisplayArea(TFT_WHITE, color);
+-    #ifdef HAS_FULL_SCREEN
+-      display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-      if (scan_mode == WIFI_SCAN_AP)
+-        display_obj.tft.drawCentreString(text_table4[38],SCREEN_WIDTH / 2,16,2);
+-      else if (scan_mode == WIFI_SCAN_WAR_DRIVE) {
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      if (scan_mode == WIFI_SCAN_AP) {
++        this->setupDemiurgSnifferUI("BEACON SNIFF", "Scanning 2.4G / 5G AP beacons", "RSSI | CH | SSID / BSSID");
++      } else {
++        this->setupScanDisplayArea(TFT_WHITE, color);
+         for (int i = 0; i < mac_history_len; ++i)
+           memset(mac_history[i].bytes, 0, sizeof(mac_history[i].bytes));
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+         display_obj.tft.drawCentreString("Wardrive", SCREEN_WIDTH / 2, 16, 2);
++        display_obj.touchToExit();
+       }
+-      #ifdef HAS_ILI9341
+-        if (scan_mode != WIFI_SCAN_AP)
+-          display_obj.touchToExit();
++    #else
++      this->setupScanDisplayArea(TFT_WHITE, color);
++      #ifdef HAS_FULL_SCREEN
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++        if (scan_mode == WIFI_SCAN_AP)
++          display_obj.tft.drawCentreString(text_table4[38],SCREEN_WIDTH / 2,16,2);
++        else if (scan_mode == WIFI_SCAN_WAR_DRIVE) {
++          for (int i = 0; i < mac_history_len; ++i)
++            memset(mac_history[i].bytes, 0, sizeof(mac_history[i].bytes));
++          display_obj.tft.drawCentreString("Wardrive", SCREEN_WIDTH / 2, 16, 2);
++        }
++        #ifdef HAS_ILI9341
++          if (scan_mode != WIFI_SCAN_AP)
++            display_obj.touchToExit();
++        #endif
+       #endif
++      display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
++      if (scan_mode != WIFI_SCAN_WAR_DRIVE) {
++        display_obj.tftDrawChannelScaleButtons(set_channel, false);
++        display_obj.tftDrawExitScaleButtons(false);
++        display_obj.tftDrawChanHopButton(false, settings_obj.loadSetting<bool>("ChanHop"));
++      }
+     #endif
+-    display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
+-    if (scan_mode != WIFI_SCAN_WAR_DRIVE) {
+-      display_obj.tftDrawChannelScaleButtons(set_channel, false);
+-      display_obj.tftDrawExitScaleButtons(false);
+-      display_obj.tftDrawChanHopButton(false, settings_obj.loadSetting<bool>("ChanHop"));
+-    }
+     //}
+   #endif
+ 
+@@ -6943,33 +7520,47 @@ void WiFiScan::RunRawScan(uint8_t scan_mode, uint16_t color) {
+   this->setLEDMode(MODE_SNIFF);
+   
+   #ifdef HAS_SCREEN
+-    this->setupScanDisplayArea(TFT_WHITE, color);
+-    #ifdef HAS_FULL_SCREEN
+-      display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-      if (scan_mode != WIFI_SCAN_SIG_STREN) {
+-        display_obj.tft.setTextColor(TFT_BLACK, color);
+-        display_obj.tft.drawCentreString(text_table1[58],SCREEN_WIDTH / 2,16,2);
+-      }
+-      else {
+-        display_obj.tft.setTextColor(TFT_BLACK, color);
+-        display_obj.tft.drawCentreString("Fox Hunt", SCREEN_WIDTH / 2, 16, 2);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      if (scan_mode == WIFI_SCAN_RAW_CAPTURE) {
++        this->setupDemiurgSnifferUI("RAW CAPTURE", "Capturing 802.11 frames...", "Live counters updating every 1s");
++      } else {
++        this->setupDemiurgSnifferUI("FOX HUNT", "Tracking target RSSI...", "Move antenna to peak signal");
++        display_obj.tft.fillRect(0, 253, SCREEN_WIDTH, 12, TFT_BLACK);
++        display_obj.tft.setTextColor(0x8410, TFT_BLACK);
++        display_obj.tft.setCursor(6, 255);
++        display_obj.tft.print(F("RSSI DIRECTIONAL"));
++        display_obj.tft.setCursor(172, 255);
++        display_obj.tft.print(F("BACK:EXIT"));
+       }
+-    #endif
+-    display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
++    #else
++      this->setupScanDisplayArea(TFT_WHITE, color);
++      #ifdef HAS_FULL_SCREEN
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++        if (scan_mode != WIFI_SCAN_SIG_STREN) {
++          display_obj.tft.setTextColor(TFT_BLACK, color);
++          display_obj.tft.drawCentreString(text_table1[58],SCREEN_WIDTH / 2,16,2);
++        }
++        else {
++          display_obj.tft.setTextColor(TFT_BLACK, color);
++          display_obj.tft.drawCentreString("Fox Hunt", SCREEN_WIDTH / 2, 16, 2);
++        }
++      #endif
++      display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
+ 
+ 
+-    #ifdef HAS_ILI9341
+-      if ((scan_mode == WIFI_SCAN_RAW_CAPTURE) ||
+-          (scan_mode == WIFI_SCAN_SIG_STREN)) {
+-        display_obj.tft.setFreeFont(NULL);
+-        display_obj.tft.setTextSize(1);
+-        display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
+-        if (scan_mode == WIFI_SCAN_RAW_CAPTURE) {
+-          display_obj.tftDrawChannelScaleButtons(set_channel, false);
+-          display_obj.tftDrawExitScaleButtons(false);
+-          display_obj.tftDrawChanHopButton(false, settings_obj.loadSetting<bool>("ChanHop"));
++      #ifdef HAS_ILI9341
++        if ((scan_mode == WIFI_SCAN_RAW_CAPTURE) ||
++            (scan_mode == WIFI_SCAN_SIG_STREN)) {
++          display_obj.tft.setFreeFont(NULL);
++          display_obj.tft.setTextSize(1);
++          display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
++          if (scan_mode == WIFI_SCAN_RAW_CAPTURE) {
++            display_obj.tftDrawChannelScaleButtons(set_channel, false);
++            display_obj.tftDrawExitScaleButtons(false);
++            display_obj.tftDrawChanHopButton(false, settings_obj.loadSetting<bool>("ChanHop"));
++          }
+         }
+-      }
++      #endif
+     #endif
+   #endif
+   
+@@ -6990,16 +7581,20 @@ void WiFiScan::RunDeauthScan(uint8_t scan_mode, uint16_t color) {
+   this->setLEDMode(MODE_SNIFF);
+   
+   #ifdef HAS_SCREEN
+-    this->setupScanDisplayArea(TFT_BLACK, color);
+-    #ifdef HAS_FULL_SCREEN
+-      display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-      display_obj.tft.drawCentreString(text_table4[39],SCREEN_WIDTH / 2,16,2);
+-    #endif
+-    display_obj.tft.setTextColor(TFT_RED, TFT_BLACK);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      this->setupDemiurgSnifferUI("DEAUTH SNIFF", "Watching for Deauth / Disassoc", "Alerts appear here in real time");
++    #else
++      this->setupScanDisplayArea(TFT_BLACK, color);
++      #ifdef HAS_FULL_SCREEN
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++        display_obj.tft.drawCentreString(text_table4[39],SCREEN_WIDTH / 2,16,2);
++      #endif
++      display_obj.tft.setTextColor(TFT_RED, TFT_BLACK);
+ 
+-    display_obj.tftDrawChannelScaleButtons(set_channel, false);
+-    display_obj.tftDrawExitScaleButtons(false);
+-    display_obj.tftDrawChanHopButton(false, settings_obj.loadSetting<bool>("ChanHop"));
++      display_obj.tftDrawChannelScaleButtons(set_channel, false);
++      display_obj.tftDrawExitScaleButtons(false);
++      display_obj.tftDrawChanHopButton(false, settings_obj.loadSetting<bool>("ChanHop"));
++    #endif
+   #endif
+   
+   esp_wifi_init(&cfg2);
+@@ -7023,12 +7618,23 @@ void WiFiScan::RunSAEScan(uint8_t scan_mode, uint16_t color) {
+   this->setLEDMode(MODE_SNIFF);
+   
+   #ifdef HAS_SCREEN
+-    this->setupScanDisplayArea(TFT_BLACK, color);
+-    #ifdef HAS_FULL_SCREEN
+-      display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-      display_obj.tft.drawCentreString(F("SAE Commit"),SCREEN_WIDTH / 2,16,2);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      if (scan_mode == WIFI_SCAN_SAE_COMMIT) {
++        this->setupDemiurgSnifferUI("SAE COMMIT", "Watching WPA3 SAE handshakes", "Captures SAE Commit frames");
++      } else {
++        this->setupScanDisplayArea(TFT_BLACK, color);
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++        display_obj.tft.drawCentreString(F("SAE Commit"),SCREEN_WIDTH / 2,16,2);
++        this->prepareScanStage(TFT_GREEN, TFT_BLACK);
++      }
++    #else
++      this->setupScanDisplayArea(TFT_BLACK, color);
++      #ifdef HAS_FULL_SCREEN
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++        display_obj.tft.drawCentreString(F("SAE Commit"),SCREEN_WIDTH / 2,16,2);
++      #endif
++      this->prepareScanStage(TFT_GREEN, TFT_BLACK);
+     #endif
+-    this->prepareScanStage(TFT_GREEN, TFT_BLACK);
+   #endif
+ 
+   if (scan_mode == WIFI_ATTACK_SAE_COMMIT)
+@@ -7109,28 +7715,44 @@ void WiFiScan::RunProbeScan(uint8_t scan_mode, uint16_t color) {
+   this->setLEDMode(MODE_SNIFF);
+   
+   #ifdef HAS_SCREEN
+-    this->setupScanDisplayArea(TFT_BLACK, color);
+-    #ifdef HAS_FULL_SCREEN
+-      display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
+-      if (scan_mode == WIFI_SCAN_PROBE)
+-        display_obj.tft.drawCentreString(text_table4[40],SCREEN_WIDTH / 2,16,2);
+-      else if (scan_mode == WIFI_SCAN_DETECT_FOLLOW) 
+-        display_obj.tft.drawCentreString("MAC Monitor",SCREEN_WIDTH / 2,16,2);
+-      else {
+-        display_obj.tft.drawCentreString("Flock Sniff",SCREEN_WIDTH / 2,16,2);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      if (scan_mode == WIFI_SCAN_PROBE) {
++        this->setupDemiurgSnifferUI("PROBE SNIFF", "Sweeping channels for probes...", "Open WiFi settings on phone to test");
++      } else if (scan_mode == BT_SCAN_FLOCK) {
++        this->setupDemiurgSnifferUI("FLOCK SNIFF", "Scanning Flock WiFi/BLE frames", "Waiting for matching probes...");
++      } else {
++        this->setupDemiurgSnifferUI("MAC MONITOR", "Tracking WiFi & BLE nearby...", "Flags devices following you");
++        display_obj.tft.fillRect(0, 253, SCREEN_WIDTH, 12, TFT_BLACK);
++        display_obj.tft.setTextColor(0x8410, TFT_BLACK);
++        display_obj.tft.setCursor(6, 255);
++        display_obj.tft.print(F("WIFI + BLE TRACKER"));
++        display_obj.tft.setCursor(172, 255);
++        display_obj.tft.print(F("BACK:EXIT"));
++      }
++    #else
++      this->setupScanDisplayArea(TFT_BLACK, color);
++      #ifdef HAS_FULL_SCREEN
++        display_obj.tft.fillRect(0,16,SCREEN_WIDTH,16, color);
++        if (scan_mode == WIFI_SCAN_PROBE)
++          display_obj.tft.drawCentreString(text_table4[40],SCREEN_WIDTH / 2,16,2);
++        else if (scan_mode == WIFI_SCAN_DETECT_FOLLOW) 
++          display_obj.tft.drawCentreString("MAC Monitor",SCREEN_WIDTH / 2,16,2);
++        else {
++          display_obj.tft.drawCentreString("Flock Sniff",SCREEN_WIDTH / 2,16,2);
++        }
++      #endif
++      #ifdef HAS_ILI9341
++        if ((scan_mode != WIFI_SCAN_PROBE) &&
++            (scan_mode != BT_SCAN_FLOCK))
++          display_obj.touchToExit();
++      #endif
++      display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
++      if (scan_mode != WIFI_SCAN_DETECT_FOLLOW) {
++        display_obj.tftDrawChannelScaleButtons(set_channel, false);
++        display_obj.tftDrawExitScaleButtons(false);
++        display_obj.tftDrawChanHopButton(false, settings_obj.loadSetting<bool>("ChanHop"));
+       }
+     #endif
+-    #ifdef HAS_ILI9341
+-      if ((scan_mode != WIFI_SCAN_PROBE) &&
+-          (scan_mode != BT_SCAN_FLOCK))
+-        display_obj.touchToExit();
+-    #endif
+-    display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
+-    if (scan_mode != WIFI_SCAN_DETECT_FOLLOW) {
+-      display_obj.tftDrawChannelScaleButtons(set_channel, false);
+-      display_obj.tftDrawExitScaleButtons(false);
+-      display_obj.tftDrawChanHopButton(false, settings_obj.loadSetting<bool>("ChanHop"));
+-    }
+     //}
+   #endif
+   
+@@ -9058,6 +9680,9 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+           return;
+         }
+         else if (wifi_scan_obj.currentScanMode == WIFI_SCAN_AP) {
++          #ifdef DEMIURG_MARAUDER_OVERRIDE
++            wifi_scan_obj.demiurg_sniffer_pkts++;
++          #endif
+           delay(random(0, 10));
+           Serial.print(snifferPacket->rx_ctrl.rssi);
+           Serial.print(F(" Ch: "));
+@@ -9110,6 +9735,9 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+       else if (snifferPacket->payload[0] == 0x40) {
+         if (wifi_scan_obj.currentScanMode == WIFI_SCAN_PROBE) {
+           String probe_req_essid;
++          #ifdef DEMIURG_MARAUDER_OVERRIDE
++            wifi_scan_obj.demiurg_sniffer_pkts++;
++          #endif
+ 
+           delay(random(0, 10));
+           Serial.print(snifferPacket->rx_ctrl.rssi);
+@@ -9117,18 +9745,31 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+           Serial.print(snifferPacket->rx_ctrl.channel);
+           Serial.print(F(" Client: "));
+           Serial.print(addr);
+-          display_string.concat(screenMac(addr));
+           Serial.print(F(" Requesting: "));
+-          display_string.concat(" -> ");
+           for (int i = 0; i < snifferPacket->payload[25]; i++)
+           {
+             Serial.print((char)snifferPacket->payload[26 + i]);
+             probe_req_essid.concat((char)snifferPacket->payload[26 + i]);
+           }
+ 
+-          probe_req_essid = wifi_scan_obj.checkEmptyProbe(probe_req_essid);
+-
+-          display_string.concat(screenName(probe_req_essid));
++          #ifdef DEMIURG_MARAUDER_OVERRIDE
++            const bool named_probe = (probe_req_essid.length() > 0);
++            String mac_full = screenMac(addr);
++            String mac_short = mac_full.length() >= 8 ? mac_full.substring(mac_full.length() - 8) : mac_full;
++            char pbuf[48];
++            snprintf(pbuf, sizeof(pbuf), "%s%3d c%02u %s %s",
++                     named_probe ? GREEN_KEY : CYAN_KEY,
++                     (int)snifferPacket->rx_ctrl.rssi,
++                     (unsigned)snifferPacket->rx_ctrl.channel,
++                     mac_short.c_str(),
++                     named_probe ? screenName(probe_req_essid).c_str() : "<any>");
++            display_string = String(pbuf);
++          #else
++            display_string.concat(screenMac(addr));
++            display_string.concat(" -> ");
++            probe_req_essid = wifi_scan_obj.checkEmptyProbe(probe_req_essid);
++            display_string.concat(screenName(probe_req_essid));
++          #endif
+ 
+           if (probe_req_essid.length() > 0) {
+               bool essidExist = false;
+@@ -9153,10 +9794,12 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+           // The same characters print from previous lines so I just overwrite them
+           // with spaces.
+           #ifdef HAS_SCREEN
+-            for (int i = 0; i < 19 - snifferPacket->payload[25]; i++)
+-            {
+-              display_string.concat(" ");
+-            }
++            #ifndef DEMIURG_MARAUDER_OVERRIDE
++              for (int i = 0; i < 19 - snifferPacket->payload[25]; i++)
++              {
++                display_string.concat(" ");
++              }
++            #endif
+       
+             display_obj.queueLine(display_string);
+           #endif
+@@ -9429,6 +10072,9 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+   else if (wifi_scan_obj.currentScanMode == WIFI_SCAN_DEAUTH) {
+     if (type == WIFI_PKT_MGMT) {
+       if ((snifferPacket->payload[0] == 0xA0 || snifferPacket->payload[0] == 0xC0 )) {
++        #ifdef DEMIURG_MARAUDER_OVERRIDE
++          wifi_scan_obj.demiurg_sniffer_pkts++;
++        #endif
+         Serial.print(snifferPacket->rx_ctrl.rssi);
+         Serial.print(F(" Ch: "));
+         Serial.print((String)snifferPacket->rx_ctrl.channel + " ");
+@@ -11047,6 +11693,20 @@ bool WiFiScan::filterActive() {
+     }
+ 
+     void WiFiScan::drawPacketMonitorGraphs() {
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++      {
++        const int16_t graph_top = 76;
++        const int16_t graph_bot = 250;
++        const int16_t lane_height = (graph_bot - graph_top) / 3; // 58px each
++        drawPacketMonitorGraph(packet_monitor_beacons, graph_top,
++                               graph_top + lane_height - 1, TFT_GREEN, "BCN");
++        drawPacketMonitorGraph(packet_monitor_deauths, graph_top + lane_height,
++                               graph_top + (lane_height * 2) - 1, TFT_RED, "DEA");
++        drawPacketMonitorGraph(packet_monitor_probes, graph_top + (lane_height * 2),
++                               graph_bot, TFT_CYAN, "PRB");
++        return;
++      }
++      #endif
+       #if defined(MARAUDER_MINI_V3) || defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
+         const int16_t graph_top = 28;
+       #else
+@@ -11062,6 +11722,12 @@ bool WiFiScan::filterActive() {
+     }
+ 
+     void WiFiScan::drawPacketMonitorControls() {
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++        this->setupDemiurgSnifferUI("PACKET MON", nullptr, nullptr);
++        this->demiurg_sniffer_hop = false; // Packet monitor starts locked on current CH; ENT toggles HOP
++        this->updateDemiurgSnifferBar(true);
++        return;
++      #endif
+       #if defined(MARAUDER_MINI_V3) || defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
+         display_obj.tft.fillRect(0, 0, SCREEN_WIDTH, 28, TFT_BLACK);
+       #else
+@@ -11094,6 +11760,20 @@ bool WiFiScan::filterActive() {
+   #if defined(HAS_ILI9341) || (defined(MARAUDER_MINI_V3) && !defined(DUAL_MINI_C5)) || \
+       defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
+   void WiFiScan::packetMonitorMain(uint32_t currentTime) {
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      static uint32_t pm_hop_ms = 0;
++      if (this->demiurg_sniffer_hop && (currentTime - pm_hop_ms >= 1000)) {
++        pm_hop_ms = currentTime;
++        this->channelHop();
++      }
++      if (currentTime - initTime >= PACKET_MONITOR_REFRESH_MS) {
++        initTime = currentTime;
++        this->samplePacketMonitorGraph();
++        this->drawPacketMonitorGraphs();
++        this->updateDemiurgSnifferBar();
++      }
++      return;
++    #endif
+     #ifdef HAS_ILI9341
+       const int8_t b = this->checkAnalyzerButtons(currentTime);
+ 
+@@ -11177,16 +11857,26 @@ void WiFiScan::channelHop(bool filtered, bool ranged) {
+   int top_chan = 0;
+   int bot_chan = 0;
+ 
+-  if ((!settings_obj.loadSetting<bool>("ChanHop")) &&
+-      ((this->currentScanMode == WIFI_SCAN_AP) ||
+-       (this->currentScanMode == WIFI_SCAN_PROBE) ||
+-       (this->currentScanMode == WIFI_SCAN_DEAUTH) ||
+-       (this->currentScanMode == WIFI_SCAN_EAPOL) ||
+-       (this->currentScanMode == WIFI_SCAN_RAW_CAPTURE) ||
+-       (this->currentScanMode == WIFI_SCAN_SIG_STREN) ||
+-       (this->currentScanMode == WIFI_SCAN_PACKET_RATE) ||
+-       (this->currentScanMode == BT_SCAN_FLOCK)))
+-    return;
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    if (isDemiurgChannelSniffer(this->currentScanMode)) {
++      if (!this->demiurg_sniffer_hop) return;
++    } else if ((!settings_obj.loadSetting<bool>("ChanHop")) &&
++               ((this->currentScanMode == WIFI_SCAN_SIG_STREN) ||
++                (this->currentScanMode == WIFI_SCAN_PACKET_RATE))) {
++      return;
++    }
++  #else
++    if ((!settings_obj.loadSetting<bool>("ChanHop")) &&
++        ((this->currentScanMode == WIFI_SCAN_AP) ||
++         (this->currentScanMode == WIFI_SCAN_PROBE) ||
++         (this->currentScanMode == WIFI_SCAN_DEAUTH) ||
++         (this->currentScanMode == WIFI_SCAN_EAPOL) ||
++         (this->currentScanMode == WIFI_SCAN_RAW_CAPTURE) ||
++         (this->currentScanMode == WIFI_SCAN_SIG_STREN) ||
++         (this->currentScanMode == WIFI_SCAN_PACKET_RATE) ||
++         (this->currentScanMode == BT_SCAN_FLOCK)))
++      return;
++  #endif
+ 
+   if (!filtered) {
+     #ifndef HAS_DUAL_BAND
+@@ -11302,6 +11992,12 @@ void WiFiScan::signalAnalyzerLoop(uint32_t tick) {
+     }
+     
+     #ifdef HAS_ILI9341
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++        if (isDemiurgAnySniffer(this->currentScanMode)) {
++          this->updateDemiurgSnifferBar();
++          return;
++        }
++      #endif
+       int8_t b = this->checkAnalyzerButtons(millis());
+ 
+       if (b == EXIT_BUTTON_INDEX) {
+@@ -11364,6 +12060,28 @@ void WiFiScan::signalAnalyzerLoop(uint32_t tick) {
+ 
+ void WiFiScan::drawChannelLine() {
+   #ifdef HAS_SCREEN
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      auto& t = display_obj.tft;
++      t.setFreeFont(NULL);
++      t.setTextSize(1);
++      t.setTextWrap(false);
++      t.fillRect(0, 76, SCREEN_WIDTH, 24, TFT_BLACK);
++      const int slot_w = SCREEN_WIDTH / CHAN_PER_PAGE;
++      for (int i = 0; i < CHAN_PER_PAGE; i++) {
++        const int idx = i + (CHAN_PER_PAGE * (this->activity_page - 1));
++        #ifdef HAS_DUAL_BAND
++          if (idx >= DUAL_BAND_CHANNELS) continue;
++          const int ch = this->dual_band_channels[idx];
++        #else
++          if (idx >= MAX_CHANNEL) continue;
++          const int ch = idx + 1;
++        #endif
++        t.setTextColor(ch > 14 ? TFT_MAGENTA : TFT_CYAN, TFT_BLACK);
++        t.setCursor(i * slot_w + 4, 84);
++        t.print(ch);
++      }
++      return;
++    #endif
+     display_obj.tft.fillRect(0, SCREEN_HEIGHT - GRAPH_VERT_LIM - (CHAR_WIDTH * 2), SCREEN_WIDTH, (CHAR_WIDTH * 2) - 1, TFT_BLACK);
+     #ifndef HAS_DUAL_BAND
+       for (int i = 1; i < CHAN_PER_PAGE + 1; i++) {
+@@ -11411,6 +12129,12 @@ void WiFiScan::channelActivityLoop(uint32_t tick) {
+     }
+ 
+     #ifdef HAS_ILI9341
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++        if (isDemiurgAnySniffer(this->currentScanMode)) {
++          this->updateDemiurgSnifferBar();
++          return;
++        }
++      #endif
+       int8_t b = this->checkAnalyzerButtons(millis());
+ 
+       if (b == EXIT_BUTTON_INDEX) {
+@@ -11475,6 +12199,12 @@ void WiFiScan::channelActivityLoop(uint32_t tick) {
+     }
+ 
+     #ifdef HAS_ILI9341
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++        if (isDemiurgAnySniffer(this->currentScanMode)) {
++          this->updateDemiurgSnifferBar();
++          return;
++        }
++      #endif
+       int8_t b = this->checkAnalyzerButtons(millis());
+ 
+       if (b == EXIT_BUTTON_INDEX) {
+@@ -11545,42 +12275,90 @@ void WiFiScan::displayAnalyzerString(String str) {
+ 
+ void WiFiScan::renderRawStats() {
+   #ifdef HAS_SCREEN
+-    uint8_t line_count = 0;
+-    display_obj.tft.fillRect(0,
+-                            (STATUS_BAR_WIDTH * 2) + 1 + EXT_BUTTON_WIDTH,
+-                            TFT_WIDTH,
+-                            TFT_HEIGHT - STATUS_BAR_WIDTH + 1,
+-                            TFT_BLACK);
+-    display_obj.tft.setCursor(0, (STATUS_BAR_WIDTH * 2) + CHAR_WIDTH + EXT_BUTTON_WIDTH);
+-    display_obj.tft.setTextSize(1);
+-    display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      this->updateDemiurgSnifferBar(true);
++      auto& t = display_obj.tft;
++      t.setFreeFont(NULL);
++      t.setTextSize(1);
++      t.setTextWrap(false);
++      t.fillRect(0, 76, SCREEN_WIDTH, 175, TFT_BLACK);
++
++      int16_t y = 84;
++      auto row = [&](const char* k1, uint32_t v1, uint16_t c1, const char* k2, uint32_t v2, uint16_t c2) {
++        t.setTextColor(0x8410, TFT_BLACK);
++        t.setCursor(8, y);
++        t.print(k1);
++        t.setTextColor(c1, TFT_BLACK);
++        t.setCursor(70, y);
++        t.printf("%lu", (unsigned long)v1);
++        if (k2) {
++          t.setTextColor(0x8410, TFT_BLACK);
++          t.setCursor(126, y);
++          t.print(k2);
++          t.setTextColor(c2, TFT_BLACK);
++          t.setCursor(184, y);
++          t.printf("%lu", (unsigned long)v2);
++        }
++        y += 18;
++      };
+ 
+-    display_obj.tft.println(F("Stats"));
++      row("MGMT",   this->mgmt_frames,   TFT_CYAN,   "DATA",   this->data_frames,   TFT_WHITE);
++      row("BEACON", this->beacon_frames, TFT_WHITE,  "DEAUTH", this->deauth_frames, this->deauth_frames ? TFT_RED : 0x8410);
++      row("P-REQ",  this->req_frames,    TFT_GREEN,  "P-RES",  this->resp_frames,   TFT_CYAN);
++      row("EAPOL",  this->eapol_frames,  this->eapol_frames ? TFT_GREEN : TFT_YELLOW,
++          (this->currentScanMode == WIFI_SCAN_EAPOL || this->currentScanMode == WIFI_SCAN_ACTIVE_EAPOL) ? "FULL" : nullptr,
++          this->getCompleteEapol(), TFT_MAGENTA);
++
++      t.drawFastHLine(8, y, SCREEN_WIDTH - 16, 0x3186);
++      y += 10;
++      t.setTextColor(0x8410, TFT_BLACK);
++      t.setCursor(8, y);
++      t.printf("RSSI RANGE: %d .. %d dBm", this->min_rssi, this->max_rssi);
++      y += 16;
++      t.setTextColor(this->send_deauth ? TFT_GREEN : 0x8410, TFT_BLACK);
++      t.setCursor(8, y);
++      t.print(this->send_deauth ? F("DEAUTH TX: ACTIVE") : F("MODE: PASSIVE SNIFF"));
++      y += 16;
++      t.setTextColor(TFT_CYAN, TFT_BLACK);
++      t.setCursor(8, y);
++      t.print(F("PCAP -> USB-SERIAL BRIDGE"));
++    #else
++      uint8_t line_count = 0;
++      display_obj.tft.fillRect(0,
++                              (STATUS_BAR_WIDTH * 2) + 1 + EXT_BUTTON_WIDTH,
++                              TFT_WIDTH,
++                              TFT_HEIGHT - STATUS_BAR_WIDTH + 1,
++                              TFT_BLACK);
++      display_obj.tft.setCursor(0, (STATUS_BAR_WIDTH * 2) + CHAR_WIDTH + EXT_BUTTON_WIDTH);
++      display_obj.tft.setTextSize(1);
++      display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
+ 
+-    display_obj.tft.setTextColor(TFT_WHITE, TFT_BLACK);
++      display_obj.tft.println(F("Stats"));
+ 
+-    display_obj.tft.println("     Mgmt: " + (String)this->mgmt_frames);
+-    display_obj.tft.println("     Data: " + (String)this->data_frames);
+-    display_obj.tft.println("   Beacon: " + (String)this->beacon_frames);
+-    display_obj.tft.println("Probe Req: " + (String)this->req_frames);
+-    display_obj.tft.println("Probe Res: " + (String)this->resp_frames);
+-    display_obj.tft.println("   Deauth: " + (String)this->deauth_frames);
+-    display_obj.tft.println("    EAPOL: " + (String)this->eapol_frames);
+-    if ((this->currentScanMode == WIFI_SCAN_EAPOL) ||
+-        (this->currentScanMode == WIFI_SCAN_ACTIVE_EAPOL)) {
+-      display_obj.tft.setTextColor(TFT_MAGENTA, TFT_BLACK);
+-      display_obj.tft.println("Complete EAPOL: " + (String)this->getCompleteEapol());
+       display_obj.tft.setTextColor(TFT_WHITE, TFT_BLACK);
+-    }
+-    display_obj.tft.println("     RSSI: " + (String)this->min_rssi + " - " + (String)this->max_rssi);
+-    if (this->send_deauth) {
+-    display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
+-    display_obj.tft.println(F("\nDEAUTH TX: TRUE"));
+-    } else {
+-    display_obj.tft.setTextColor(TFT_RED, TFT_BLACK);
+-    display_obj.tft.println(F("\nDEAUTH TX: FALSE"));
+-    }
+ 
++      display_obj.tft.println("     Mgmt: " + (String)this->mgmt_frames);
++      display_obj.tft.println("     Data: " + (String)this->data_frames);
++      display_obj.tft.println("   Beacon: " + (String)this->beacon_frames);
++      display_obj.tft.println("Probe Req: " + (String)this->req_frames);
++      display_obj.tft.println("Probe Res: " + (String)this->resp_frames);
++      display_obj.tft.println("   Deauth: " + (String)this->deauth_frames);
++      display_obj.tft.println("    EAPOL: " + (String)this->eapol_frames);
++      if ((this->currentScanMode == WIFI_SCAN_EAPOL) ||
++          (this->currentScanMode == WIFI_SCAN_ACTIVE_EAPOL)) {
++        display_obj.tft.setTextColor(TFT_MAGENTA, TFT_BLACK);
++        display_obj.tft.println("Complete EAPOL: " + (String)this->getCompleteEapol());
++        display_obj.tft.setTextColor(TFT_WHITE, TFT_BLACK);
++      }
++      display_obj.tft.println("     RSSI: " + (String)this->min_rssi + " - " + (String)this->max_rssi);
++      if (this->send_deauth) {
++      display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
++      display_obj.tft.println(F("\nDEAUTH TX: TRUE"));
++      } else {
++      display_obj.tft.setTextColor(TFT_RED, TFT_BLACK);
++      display_obj.tft.println(F("\nDEAUTH TX: FALSE"));
++      }
++    #endif
+   #endif
+ 
+   Serial.println("     Mgmt: " + (String)this->mgmt_frames);
+@@ -11603,6 +12381,54 @@ void WiFiScan::renderRawStats() {
+ }
+ 
+ void WiFiScan::renderPacketRate() {
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    #ifdef HAS_SCREEN
++      this->updateDemiurgSnifferBar(true);
++      auto& t = display_obj.tft;
++      t.setFreeFont(NULL);
++      t.setTextSize(1);
++      t.setTextWrap(false);
++      t.fillRect(0, 76, SCREEN_WIDTH, 175, TFT_BLACK);
++      int16_t y = 82;
++      int shown = 0;
++      for (int i = 0; i < access_points->size() && y < 242; i++) {
++        AccessPoint ap = access_points->get(i);
++        if (ap.selected) {
++          t.setTextColor(TFT_CYAN, TFT_BLACK);
++          t.setCursor(6, y);
++          String lbl = screenName(ap.essid);
++          if (lbl.length() > 22) lbl = lbl.substring(0, 22);
++          t.printf("AP %-22s %6lu", lbl.c_str(), (unsigned long)ap.packets);
++          y += 14;
++          shown++;
++        }
++      }
++      for (int i = 0; i < stations->size() && y < 242; i++) {
++        Station st = stations->get(i);
++        if (st.selected) {
++          t.setTextColor(TFT_YELLOW, TFT_BLACK);
++          t.setCursor(6, y);
++          String mac = screenMac(macToString(st.mac));
++          t.printf("ST %-17s %8lu", mac.c_str(), (unsigned long)st.packets);
++          y += 14;
++          shown++;
++        }
++      }
++      if (shown == 0) {
++        t.setTextColor(0xFD20, TFT_BLACK);
++        t.setCursor(8, 108);
++        t.print(F("NO TARGETS SELECTED!"));
++        t.setTextColor(0x8410, TFT_BLACK);
++        t.setCursor(8, 128);
++        t.print(F("1. Run WiFi -> Scan APs / STA"));
++        t.setCursor(8, 144);
++        t.print(F("2. Select targets in General"));
++        t.setCursor(8, 160);
++        t.print(F("3. Return to Packet Count"));
++      }
++    #endif
++    return;
++  #endif
+   uint8_t line_count = 0;
+   #ifdef HAS_SCREEN
+     display_obj.tft.fillRect(0,
+@@ -11649,6 +12475,12 @@ void WiFiScan::packetRateLoop(uint32_t tick) {
+   }
+ 
+   #ifdef HAS_ILI9341
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      if (isDemiurgChannelSniffer(this->currentScanMode)) {
++        this->updateDemiurgSnifferBar();
++        return;
++      }
++    #endif
+     int8_t b = this->checkAnalyzerButtons(millis());
+ 
+     if (b == EXIT_BUTTON_INDEX) {
+@@ -12000,6 +12832,56 @@ void WiFiScan::updateTrackerUI() {
+   uint8_t n = this->build_top10_for_ui(ui_list, MacSortMode::MOST_FRAMES);
+ 
+   #ifdef HAS_SCREEN
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      this->updateDemiurgSnifferBar();
++      auto& t = display_obj.tft;
++      t.setFreeFont(NULL);
++      t.setTextSize(1);
++      t.setTextWrap(false);
++      t.fillRect(0, 76, SCREEN_WIDTH, 175, TFT_BLACK);
++      t.setCursor(6, 78);
++      t.setTextColor(TFT_RED, TFT_BLACK);
++      t.print(F("FOLLOW"));
++      t.setTextColor(0x8410, TFT_BLACK);
++      t.print(F(" | "));
++      t.setTextColor(TFT_WHITE, TFT_BLACK);
++      t.print(F("WIFI"));
++      t.setTextColor(0x8410, TFT_BLACK);
++      t.print(F(" | "));
++      t.setTextColor(TFT_CYAN, TFT_BLACK);
++      t.print(F("BLE"));
++      t.setTextColor(0x8410, TFT_BLACK);
++      t.setCursor(168, 78);
++      t.printf("DEV %u", (unsigned)n);
++      t.drawFastHLine(6, 89, SCREEN_WIDTH - 12, 0x3186);
++
++      if (n == 0) {
++        t.setTextColor(0x8410, TFT_BLACK);
++        t.setCursor(8, 112);
++        t.print(F("Listening for nearby WiFi/BLE..."));
++      } else {
++        int16_t y = 94;
++        for (int i = 0; i < n && y <= 238; i++) {
++          uint16_t col = ui_list[i].following ? TFT_RED : (ui_list[i].bt ? TFT_CYAN : TFT_WHITE);
++          t.setTextColor(col, TFT_BLACK);
++          t.setCursor(4, y);
++          String mac = screenMac(macToString(ui_list[i].mac));
++          t.printf("%3d %s %3lu %2lus",
++                   (int)ui_list[i].rssi,
++                   mac.c_str(),
++                   (unsigned long)min((uint32_t)999, (uint32_t)ui_list[i].frame_count),
++                   (unsigned long)min((uint32_t)99, (millis() - ui_list[i].last_seen_ms) / 1000));
++          y += 14;
++        }
++      }
++      Serial.println(F("---------------"));
++      for (int i = 0; i < n; i++) {
++        if (ui_list[i].following) Serial.print(F("FOLLOWING "));
++        Serial.print(macToString(ui_list[i].mac));
++        Serial.println(" Frames: " + (String)ui_list[i].frame_count + " Last Seen: " + (String)((millis() - ui_list[i].last_seen_ms) / 1000) + "s");
++      }
++      return;
++    #endif
+ 
+     display_obj.tft.setCursor(0, (STATUS_BAR_WIDTH * 1) + CHAR_WIDTH + EXT_BUTTON_WIDTH + 1);
+ 
+@@ -12153,12 +13035,12 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
+   // GCOVR_EXCL_STOP
+ 
+   bool WiFiScan::sidecarExists(String filePath, String service) {
+-    return SD.exists(filePath + "." + service);
++    return MARAUDER_FS.exists(filePath + "." + service);
+   }
+ 
+   void WiFiScan::writeSidecar(String filePath, String service) {
+     String sidecarPath = filePath + "." + service;
+-    File f = SD.open(sidecarPath, FILE_WRITE);
++    File f = MARAUDER_FS.open(sidecarPath, FILE_WRITE);
+     if (f) {
+       #ifdef HAS_GPS
+         f.println("uploaded=" + gps_obj.getDatetime());
+@@ -12238,7 +13120,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
+     #endif
+     delay(100);
+ 
+-    if (!SD.exists(filePath)) {
++    if (!MARAUDER_FS.exists(filePath)) {
+       #ifdef HAS_SCREEN
+       display_obj.showCenterText(String(filePath + " not found").c_str(), TFT_HEIGHT / 2, true);
+       delay(2000);
+@@ -12258,7 +13140,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
+       return false;
+     }
+ 
+-    File fileToUpload = SD.open(filePath);
++    File fileToUpload = MARAUDER_FS.open(filePath);
+     if (!fileToUpload) {
+       #ifdef HAS_SCREEN
+       display_obj.clearScreen();
+@@ -12430,7 +13312,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
+ 
+     delay(100);
+ 
+-    if (!SD.exists(filePath)) {
++    if (!MARAUDER_FS.exists(filePath)) {
+       #ifdef HAS_SCREEN
+       display_obj.clearScreen();
+       display_obj.showCenterText(String(filePath + " not found").c_str(), TFT_HEIGHT / 2, true);
+@@ -12440,7 +13322,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
+       return false;
+     }
+ 
+-    File fileToUpload = SD.open(filePath);
++    File fileToUpload = MARAUDER_FS.open(filePath);
+     if (!fileToUpload) {
+       #ifdef HAS_SCREEN
+       display_obj.clearScreen();
+@@ -12725,6 +13607,54 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
+     else
+       return;
+ 
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      if (!this->fox_hunt_target.active) return;
++      if (currentScanMode == WIFI_SCAN_SIG_STREN) {
++        if (marauder::foxHuntTargetIsStale(currentTime, this->fox_hunt_target.last_seen_ms, 1500)) {
++          #ifdef HAS_DUAL_BAND
++            this->dual_band_channel_index = (this->dual_band_channel_index + 1) % DUAL_BAND_CHANNELS;
++            this->changeChannel(this->dual_band_channels[this->dual_band_channel_index]);
++          #else
++            uint8_t next_channel = marauder::foxHuntNextChannel(this->set_channel, MAX_CHANNEL);
++            this->changeChannel(next_channel);
++          #endif
++        } else {
++          this->changeChannel(this->fox_hunt_target.channel);
++        }
++      }
++      this->updateDemiurgSnifferBar();
++      const int targ_rssi = this->fox_hunt_target.rssi;
++      const uint16_t col = rssiToColorScaled(targ_rssi);
++      auto& t = display_obj.tft;
++      t.setFreeFont(NULL);
++      t.setTextWrap(false);
++      t.fillRect(0, 76, SCREEN_WIDTH, 175, TFT_BLACK);
++
++      String nm = screenIdentifier(this->fox_hunt_target.name);
++      if (nm.length() > 18) nm = nm.substring(0, 18);
++      t.setTextColor(TFT_CYAN, TFT_BLACK);
++      display_obj.showCenterText(nm.c_str(), 92, false, 2);
++
++      t.setTextColor(col, TFT_BLACK);
++      char rbuf[16];
++      snprintf(rbuf, sizeof(rbuf), "%d dBm", targ_rssi);
++      display_obj.showCenterText(rbuf, 134, false, 3);
++
++      // Signal bar inside y = 188..210
++      const int16_t bw = SCREEN_WIDTH - 24;
++      const int16_t fw = constrain((int16_t)(((targ_rssi + 100) * (bw - 2)) / 75), 0, bw - 2);
++      t.drawRect(12, 188, bw, 22, 0x4A69);
++      if (fw > 0) t.fillRect(13, 189, fw, 20, col);
++
++      const uint32_t age_ms = currentTime - this->fox_hunt_target.last_seen_ms;
++      t.setTextSize(1);
++      t.setTextColor(age_ms > 2000 ? 0xFD20 : 0x8410, TFT_BLACK);
++      char abuf[32];
++      snprintf(abuf, sizeof(abuf), "LAST SEEN: %.1fs ago", age_ms / 1000.0f);
++      display_obj.showCenterText(abuf, 224, false, 1);
++      return;
++    #endif
++
+     display_obj.tft.fillRect(0, (TFT_HEIGHT / 3), TFT_WIDTH, TFT_HEIGHT / 3, TFT_BLACK);
+ 
+     #ifdef HAS_BT
+@@ -12827,7 +13757,12 @@ void WiFiScan::main(uint32_t currentTime)
+   (currentScanMode == WIFI_SCAN_DEAUTH) ||
+   (currentScanMode == WIFI_SCAN_ALL))
+   {
+-    if (currentTime - initTime >= this->channel_hop_delay * HOP_DELAY) {
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      const uint32_t hop_interval = (currentScanMode == WIFI_SCAN_PROBE) ? 350 : (this->channel_hop_delay * HOP_DELAY);
++    #else
++      const uint32_t hop_interval = this->channel_hop_delay * HOP_DELAY;
++    #endif
++    if (currentTime - initTime >= hop_interval) {
+       initTime = millis();
+       channelHop();
+     }
+@@ -12838,12 +13773,20 @@ void WiFiScan::main(uint32_t currentTime)
+         this->signalAnalyzerLoop(currentTime);
+       #endif
+     }
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      else if (isDemiurgChannelSniffer(currentScanMode)) {
++        this->updateDemiurgSnifferBar();
++      }
++    #endif
+   }
+   else if (currentScanMode == WIFI_SCAN_SAE_COMMIT) {
+     if (currentTime - initTime >= 250) {
+       initTime = millis();
+       this->channelHop(true);
+     }
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      this->updateDemiurgSnifferBar();
++    #endif
+   }
+   else if (currentScanMode == BT_SCAN_FOX_HUNT) {
+     this->runFoxHunt(currentTime);
+@@ -13162,7 +14105,12 @@ void WiFiScan::main(uint32_t currentTime)
      }
    }
    else if (currentScanMode == WIFI_SCAN_GPS_DATA) {
@@ -11034,10 +14168,50 @@ index c79255d..25a31d6 100644
        this->RunGPSInfo();
      }
 diff --git a/esp32_marauder/WiFiScan.h b/esp32_marauder/WiFiScan.h
-index 00cc805..5dcde4c 100644
+index 00cc805..aefbabf 100644
 --- a/esp32_marauder/WiFiScan.h
 +++ b/esp32_marauder/WiFiScan.h
-@@ -894,7 +894,6 @@ class WiFiScan
+@@ -184,6 +184,39 @@
+ #define REMOTE_ID_SCAN_TARGET 88
+ #define WIFI_SCAN_CSI_MOTION 89
+ 
++#ifdef DEMIURG_MARAUDER_OVERRIDE
++inline bool isDemiurgChannelSniffer(uint8_t mode) {
++  return mode == WIFI_SCAN_PROBE ||
++         mode == WIFI_SCAN_AP ||
++         mode == WIFI_SCAN_DEAUTH ||
++         mode == WIFI_SCAN_EAPOL ||
++         mode == WIFI_SCAN_RAW_CAPTURE ||
++         mode == WIFI_SCAN_PACKET_RATE ||
++         mode == WIFI_PACKET_MONITOR ||
++         mode == WIFI_SCAN_CHAN_ANALYZER ||
++         mode == WIFI_SCAN_PWN ||
++         mode == WIFI_SCAN_PINESCAN ||
++         mode == WIFI_SCAN_MULTISSID ||
++         mode == WIFI_SCAN_AP_STA ||
++         mode == WIFI_SCAN_SAE_COMMIT ||
++         mode == BT_SCAN_FLOCK;
++}
++
++inline bool isDemiurgSpecialSniffer(uint8_t mode) {
++  return mode == WIFI_SCAN_CHAN_ACT ||
++         mode == WIFI_SCAN_DETECT_FOLLOW ||
++         mode == REMOTE_ID_SCAN_ALL ||
++         mode == REMOTE_ID_SCAN_TARGET ||
++         mode == WIFI_SCAN_SIG_STREN ||
++         mode == BT_SCAN_FOX_HUNT ||
++         mode == WIFI_SCAN_CSI_MOTION;
++}
++
++inline bool isDemiurgAnySniffer(uint8_t mode) {
++  return isDemiurgChannelSniffer(mode) || isDemiurgSpecialSniffer(mode);
++}
++#endif
++
+ #define WIFI_ATTACK_FUNNY_BEACON 99 
+ 
+ #define ATTACK_AP_SCOPE_NONE 0
+@@ -894,7 +927,6 @@ class WiFiScan
      void broadcastSetSSID(uint32_t current_time, const char* ESSID, uint8_t chan = 0, bool legit = false);
      void executeFindMyLive(uint32_t current_time);
      void RunAPScan(uint8_t scan_mode, uint16_t color);
@@ -11045,19 +14219,221 @@ index 00cc805..5dcde4c 100644
      void RunPwnScan(uint8_t scan_mode, uint16_t color);
      void RunPineScan(uint8_t scan_mode, uint16_t color);
      void RunMultiSSIDScan(uint8_t scan_mode, uint16_t color);
-@@ -1191,6 +1190,10 @@ class WiFiScan
+@@ -1191,6 +1223,20 @@ class WiFiScan
        bool executeFindMySound(bool gui = false);
      #endif
      bool filterActive();
 +    #ifdef DEMIURG_MARAUDER_OVERRIDE
 +      int gps_sky_offset = 0;
++      bool demiurg_sniffer_hop = true;
++      uint32_t demiurg_sniffer_pkts = 0;
++      uint32_t demiurg_sniffer_last_bar_ms = 0;
++      uint8_t demiurg_sniffer_last_ch = 0;
++      bool demiurg_sniffer_last_hop = false;
++      uint32_t demiurg_sniffer_last_pkts = 0xFFFFFFFF;
++      void setupDemiurgSnifferUI(const char* title, const char* wait_l1, const char* wait_l2);
++      void updateDemiurgSnifferBar(bool force = false);
++      void stepDemiurgSnifferChannel(int delta);
++      void toggleDemiurgSnifferHop();
 +    #endif
 +    void RunGPSNmea();
      bool RunGPSInfo(bool tracker = false, bool display = true, bool poi = false);
      void logPoint(String lat, String lon, float alt, String datetime, bool poi = false);
      void setMac();
+diff --git a/esp32_marauder/WiFiScanRemoteId.h b/esp32_marauder/WiFiScanRemoteId.h
+index 3e37f08..d289a1e 100644
+--- a/esp32_marauder/WiFiScanRemoteId.h
++++ b/esp32_marauder/WiFiScanRemoteId.h
+@@ -239,21 +239,34 @@ void WiFiScan::RunRemoteIdScan(uint8_t scan_mode, uint16_t color) {
+   #endif
+ 
+   #ifdef HAS_SCREEN
+-    setupScanDisplayArea(TFT_BLACK, color);
+-    // Preserve the status bar at the top of the display. Clearing the entire
+-    // screen erases its background, while periodic status updates repaint only
+-    // individual fields and leave the bar looking fragmented.
+-    display_obj.tft.fillRect(0, STATUS_BAR_WIDTH, SCREEN_WIDTH,
+-                             SCREEN_HEIGHT - STATUS_BAR_WIDTH, TFT_BLACK);
+-    display_obj.tft.setTextWrap(false);
+-    display_obj.tft.setTextSize(1);
+-    display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
+-    display_obj.tft.drawCentreString(scan_mode == REMOTE_ID_SCAN_TARGET
+-                                        ? "Remote ID Target"
+-                                        : "Remote ID Scan",
+-                                    TFT_WIDTH / 2, 16, 2);
+-    #ifdef HAS_ILI9341
+-      display_obj.touchToExit();
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      this->setupDemiurgSnifferUI(
++          scan_mode == REMOTE_ID_SCAN_TARGET ? "RID TARGET" : "REMOTE ID",
++          "Scanning Drone Remote ID...",
++          "WiFi NAN/Beacon + BLE 4/5");
++      display_obj.tft.fillRect(0, 253, SCREEN_WIDTH, 12, TFT_BLACK);
++      display_obj.tft.setTextColor(0x8410, TFT_BLACK);
++      display_obj.tft.setCursor(6, 255);
++      display_obj.tft.print(F("WIFI + BLE DRONE ID"));
++      display_obj.tft.setCursor(172, 255);
++      display_obj.tft.print(F("BACK:EXIT"));
++    #else
++      setupScanDisplayArea(TFT_BLACK, color);
++      // Preserve the status bar at the top of the display. Clearing the entire
++      // screen erases its background, while periodic status updates repaint only
++      // individual fields and leave the bar looking fragmented.
++      display_obj.tft.fillRect(0, STATUS_BAR_WIDTH, SCREEN_WIDTH,
++                               SCREEN_HEIGHT - STATUS_BAR_WIDTH, TFT_BLACK);
++      display_obj.tft.setTextWrap(false);
++      display_obj.tft.setTextSize(1);
++      display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
++      display_obj.tft.drawCentreString(scan_mode == REMOTE_ID_SCAN_TARGET
++                                          ? "Remote ID Target"
++                                          : "Remote ID Scan",
++                                      TFT_WIDTH / 2, 16, 2);
++      #ifdef HAS_ILI9341
++        display_obj.touchToExit();
++      #endif
+     #endif
+   #endif
+ 
+@@ -405,16 +418,19 @@ void WiFiScan::startRemoteIdGpx() {
+   remote_id_gpx_file_name = "";
+   memset(remote_id_gpx_tracks, 0, sizeof(remote_id_gpx_tracks));
+   if (!sd_obj.supported || !settings_obj.loadSetting<bool>("SavePCAP")) return;
++  #ifdef DEMIURG_INTERNAL_FS
++    if (!sd_obj.hasFreeSpace()) return;
++  #endif
+   for (uint16_t index = 0; index < 10000; ++index) {
+     const String candidate = "/remoteid_" + String(index) + ".gpx";
+-    if (!SD.exists(candidate)) {
++    if (!MARAUDER_FS.exists(candidate)) {
+       remote_id_gpx_file_name = candidate;
+       remote_id_gpx_session_index = index;
+       break;
+     }
+   }
+   if (remote_id_gpx_file_name.length() == 0) return;
+-  File file = SD.open(remote_id_gpx_file_name, FILE_WRITE);
++  File file = MARAUDER_FS.open(remote_id_gpx_file_name, FILE_WRITE);
+   if (!file) return;
+   file.print("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+   file.print("<gpx version=\"1.1\" creator=\"ESP32 Marauder Remote ID\" ");
+@@ -477,7 +493,7 @@ void WiFiScan::logRemoteIdGpxPositions(uint32_t nowMs) {
+     char fragmentPath[40];
+     snprintf(fragmentPath, sizeof(fragmentPath), "/remoteid_%u_%u.tmp",
+              remote_id_gpx_session_index, static_cast<unsigned>(trackIndex));
+-    File fragment = SD.open(fragmentPath, FILE_APPEND);
++    File fragment = MARAUDER_FS.open(fragmentPath, FILE_APPEND);
+     if (!fragment) continue;
+     fragment.print("      <trkpt lat=\"");
+     fragment.print(record.latitudeE7 / 1e7, 7);
+@@ -497,7 +513,7 @@ void WiFiScan::logRemoteIdGpxPositions(uint32_t nowMs) {
+ 
+ void WiFiScan::finishRemoteIdGpx() {
+   if (!remote_id_gpx_active) return;
+-  File file = SD.open(remote_id_gpx_file_name, FILE_APPEND);
++  File file = MARAUDER_FS.open(remote_id_gpx_file_name, FILE_APPEND);
+   if (file) {
+     uint8_t copyBuffer[256];
+     for (size_t trackIndex = 0; trackIndex < REMOTE_ID_CAPACITY; ++trackIndex) {
+@@ -506,7 +522,7 @@ void WiFiScan::finishRemoteIdGpx() {
+       char fragmentPath[40];
+       snprintf(fragmentPath, sizeof(fragmentPath), "/remoteid_%u_%u.tmp",
+                remote_id_gpx_session_index, static_cast<unsigned>(trackIndex));
+-      File fragment = SD.open(fragmentPath, FILE_READ);
++      File fragment = MARAUDER_FS.open(fragmentPath, FILE_READ);
+       if (!fragment) continue;
+       file.print("  <trk>\n    <name>");
+       file.print(remoteIdXmlEscape(String(track.name)));
+@@ -518,7 +534,7 @@ void WiFiScan::finishRemoteIdGpx() {
+       }
+       fragment.close();
+       file.print("    </trkseg>\n  </trk>\n");
+-      SD.remove(fragmentPath);
++      MARAUDER_FS.remove(fragmentPath);
+     }
+     file.print("</gpx>\n");
+     file.close();
+@@ -565,18 +581,32 @@ void WiFiScan::renderRemoteIdGlobal() {
+     const size_t recordCount =
+         snapshotRemoteIds(remote_id_snapshots, REMOTE_ID_CAPACITY);
+     const RemoteIdLayout layout = remoteIdLayoutForDisplay(SCREEN_WIDTH, SCREEN_HEIGHT);
+-    const int16_t top = 34;
+-    const int16_t contentHeight = SCREEN_HEIGHT - top;
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      const int16_t top = 52;
++      const int16_t bottom = 250;
++      const int16_t contentHeight = bottom - top;
++    #else
++      const int16_t top = 34;
++      const int16_t bottom = SCREEN_HEIGHT;
++      const int16_t contentHeight = bottom - top;
++    #endif
+     const int16_t legendHeight = layout == RemoteIdLayout::SplitListGrid ? 12 : 0;
+     const int16_t listHeight = layout == RemoteIdLayout::SplitListGrid
+                                    ? (contentHeight - legendHeight) / 2
+                                    : contentHeight;
+     display_obj.tft.fillRect(0, top, SCREEN_WIDTH, contentHeight, TFT_BLACK);
++    display_obj.tft.setFreeFont(NULL);
+     display_obj.tft.setTextSize(1);
++    display_obj.tft.setTextWrap(false);
+     display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
+-    display_obj.tft.setCursor(2, top + 2);
+-    display_obj.tft.print("RID devices: " + String(recordCount) +
+-                          " CH:" + String(set_channel));
++    display_obj.tft.setCursor(4, top + 2);
++    display_obj.tft.print("DRONES: " + String(recordCount) +
++                          "   CH:" + String(set_channel));
++    if (recordCount == 0) {
++      display_obj.tft.setTextColor(0x8410, TFT_BLACK);
++      display_obj.tft.setCursor(4, top + 20);
++      display_obj.tft.print(F("No Remote ID beacons yet..."));
++    }
+     const size_t rows = layout == RemoteIdLayout::Compact ? 5 :
+                         static_cast<size_t>((listHeight - 14) / 10);
+     const size_t first = recordCount > rows
+@@ -614,7 +644,7 @@ void WiFiScan::renderRemoteIdGlobal() {
+       display_obj.tft.setCursor(SCREEN_WIDTH - 62, legendTop + 1);
+       display_obj.tft.print("O Operator");
+       const int16_t gridTop = legendTop + legendHeight;
+-      const int16_t gridHeight = SCREEN_HEIGHT - gridTop;
++      const int16_t gridHeight = bottom - gridTop;
+       display_obj.tft.drawRect(0, gridTop, SCREEN_WIDTH, gridHeight, TFT_DARKGREY);
+       display_obj.tft.drawFastVLine(SCREEN_WIDTH / 2, gridTop + 2,
+                                    gridHeight - 4, TFT_DARKGREY);
+@@ -670,7 +700,7 @@ void WiFiScan::renderRemoteIdGlobal() {
+                 display_obj.tft.drawCircle(p.x, gridTop + p.y, 4, TFT_MAGENTA);
+             }
+           }
+-          display_obj.tft.setCursor(3, SCREEN_HEIGHT - 10);
++          display_obj.tft.setCursor(3, bottom - 10);
+           display_obj.tft.setTextColor(TFT_WHITE, TFT_BLACK);
+           char radiusLabel[16];
+           remoteIdFormatGridRadius(radius, radiusLabel, sizeof(radiusLabel));
+@@ -694,10 +724,19 @@ void WiFiScan::renderRemoteIdTarget() {
+   if (!snapshotRemoteIdTarget(snapshot)) return;
+   const RemoteIdRecord* record = &snapshot;
+   #ifdef HAS_SCREEN
+-    display_obj.tft.fillRect(0, 34, SCREEN_WIDTH, SCREEN_HEIGHT - 34, TFT_BLACK);
+-    display_obj.tft.setTextSize(1);
+-    display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
+-    int16_t y = 36;
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      display_obj.tft.fillRect(0, 52, SCREEN_WIDTH, 198, TFT_BLACK);
++      display_obj.tft.setFreeFont(NULL);
++      display_obj.tft.setTextSize(1);
++      display_obj.tft.setTextWrap(false);
++      display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
++      int16_t y = 55;
++    #else
++      display_obj.tft.fillRect(0, 34, SCREEN_WIDTH, SCREEN_HEIGHT - 34, TFT_BLACK);
++      display_obj.tft.setTextSize(1);
++      display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
++      int16_t y = 36;
++    #endif
+     auto line = [&](const String& value, uint16_t color = TFT_WHITE) {
+       display_obj.tft.setCursor(2, y);
+       display_obj.tft.setTextColor(color, TFT_BLACK);
 diff --git a/esp32_marauder/configs.h b/esp32_marauder/configs.h
-index 435a4e1..8447d97 100644
+index 435a4e1..c665b6d 100644
 --- a/esp32_marauder/configs.h
 +++ b/esp32_marauder/configs.h
 @@ -53,6 +53,15 @@
@@ -11076,16 +14452,23 @@ index 435a4e1..8447d97 100644
    //// END BOARD TARGETS
  
    // The official Arduino board package supplies this identifier for the XIAO
-@@ -765,12 +774,25 @@
+@@ -765,12 +774,32 @@
      #undef USE_SD
    #endif
  
-+  // Demiurg v7 has no SD card, no battery, no ACT LED, and disables PSRAM by default.
++  // Demiurg v7 uses internal 27.3 MB LittleFS ("storage" partition) as its
++  // autonomous filesystem (no external SD card, no battery, no ACT LED, no PSRAM).
 +  // Apply feature overrides here so downstream buffer/I2C/GPS sections resolve cleanly.
 +  #ifdef DEMIURG_MARAUDER_OVERRIDE
 +    #undef HAS_C5_SD
-+    #undef HAS_SD
-+    #undef USE_SD
++    #ifndef HAS_SD
++      #define HAS_SD
++    #endif
++    #ifndef USE_SD
++      #define USE_SD
++    #endif
++    #define DEMIURG_INTERNAL_FS
++    #define DEMIURG_FS_MIN_FREE_BYTES (512UL * 1024UL)
 +    #undef HAS_DIRECT_UPLOAD
 +    #undef HAS_BATTERY
 +    #undef HAS_ACT_LED
@@ -11103,7 +14486,7 @@ index 435a4e1..8447d97 100644
      #define MARAUDER_NO_PSRAM_MEMORY_PROFILE
    #endif
    //// END BOARD FEATURES
-@@ -3586,4 +3608,56 @@
+@@ -3586,4 +3615,58 @@
    #define HAS_GPS_LC76G_I2C
  #endif
  
@@ -11143,6 +14526,8 @@ index 435a4e1..8447d97 100644
 +  #undef STATUSBAR_COLOR
 +  #undef MENU_FONT
 +  #undef KEY_TEXTSIZE
++  #undef MAX_SCREEN_BUFFER
++  #define MAX_SCREEN_BUFFER 14
 +  #undef BUTTON_SCREEN_LIMIT
 +  #undef BUTTON_ARRAY_LEN
 +  #undef BUTTON_PADDING
@@ -11161,7 +14546,7 @@ index 435a4e1..8447d97 100644
 +
  #endif
 diff --git a/esp32_marauder/esp32_marauder.ino b/esp32_marauder/esp32_marauder.ino
-index b5ca37d..96e9fd2 100644
+index b5ca37d..ecf6cb7 100644
 --- a/esp32_marauder/esp32_marauder.ino
 +++ b/esp32_marauder/esp32_marauder.ino
 @@ -21,6 +21,10 @@ https://www.online-utility.org/image/convert/to/XBM
@@ -11195,7 +14580,7 @@ index b5ca37d..96e9fd2 100644
      pinMode(TFT_BL, OUTPUT);
    #endif
  
-@@ -368,7 +376,16 @@ void setup()
+@@ -368,11 +376,20 @@ void setup()
    #endif
    
    // Preset SPI CS pins to avoid bus conflicts
@@ -11212,6 +14597,11 @@ index b5ca37d..96e9fd2 100644
      digitalWrite(TFT_CS, HIGH);
    #endif
    
+-  #if defined(HAS_SD) && !defined(HAS_C5_SD)
++  #if defined(HAS_SD) && !defined(HAS_C5_SD) && !defined(DEMIURG_INTERNAL_FS)
+     pinMode(SD_CS, OUTPUT);
+ 
+     delay(10);
 @@ -485,6 +502,11 @@ void setup()
      gps_obj.begin();
    #endif
@@ -11238,3 +14628,29 @@ index b5ca37d..96e9fd2 100644
    // Save buffer to SD and/or serial
    buffer_obj.save();
  
+@@ -562,7 +591,11 @@ void loop()
+     battery_obj.main(currentTime);
+   #endif
+   if ((wifi_scan_obj.currentScanMode != WIFI_PACKET_MONITOR) ||
+-      (mini)) {
++      (mini)
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++        || true
++      #endif
++      ) {
+     #ifdef HAS_SCREEN
+       menu_function_obj.main(currentTime);
+     #endif
+diff --git a/esp32_marauder/partitions.csv b/esp32_marauder/partitions.csv
+new file mode 100644
+index 0000000..047c420
+--- /dev/null
++++ b/esp32_marauder/partitions.csv
+@@ -0,0 +1,7 @@
++# Name,   Type, SubType, Offset,   Size,      Flags
++nvs,      data, nvs,     0x9000,   0x5000,
++otadata,  data, ota,     0xe000,   0x2000,
++app0,     app,  ota_0,   0x10000,  0x400000,
++spiffs,   data, spiffs,  0x410000, 0x80000,
++storage,  data, spiffs,  0x490000, 0x1B60000,
++coredump, data, coredump,0x1FF0000,0x10000,

@@ -38,9 +38,9 @@ if (-not $FlashOnly) {
   $selectContent = $selectContent -replace '//#include <User_Setup_demiurg\.h>', '#include <User_Setup_demiurg.h>'
   [System.IO.File]::WriteAllText($selectPath, $selectContent, $utf8NoBom)
 
-  $fqbn = 'esp32:esp32:esp32c5:FlashSize=8M,PartitionScheme=default_8MB,PSRAM=disabled'
+  $fqbn = 'esp32:esp32:esp32c5:FlashSize=16M,PartitionScheme=custom,PSRAM=disabled'
 
-  Write-Host "==> Compiling DEMIURG_MARAUDER ($fqbn)..."
+  Write-Host "==> Compiling DEMIURG_MARAUDER ($fqbn, 32MB flash + LittleFS)..."
   & $arduinoCli compile `
     --config-file $configFile `
     --fqbn $fqbn `
@@ -48,6 +48,8 @@ if (-not $FlashOnly) {
     --build-property "runtime.tools.esptool_py.path=$esptoolDir" `
     --build-property "runtime.tools.esp-rv32.path=$rv32Dir" `
     --build-property "runtime.tools.esp32-arduino-libs.path=$espLibsDir" `
+    --build-property "build.flash_size=32MB" `
+    --build-property "upload.maximum_size=4194304" `
     --build-property "compiler.cpp.extra_flags=-DDEMIURG_MARAUDER" `
     --build-path $buildPath `
     --jobs 4 `

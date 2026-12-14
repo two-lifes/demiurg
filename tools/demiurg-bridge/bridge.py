@@ -116,6 +116,7 @@ class DeviceFsClient:
         self._stream_expected = 0
         self._stream_path = ""
         self._last_progress_ts = 0.0
+        self._report_cache: dict[str, dict[str, Any]] = {}
 
     def handle_protocol_line(self, line: str) -> None:
         if not line.startswith("@MARAUDER:"):
@@ -176,6 +177,11 @@ class DeviceFsClient:
                     self._result = obj
                     self._mode = None
                     self._event.set()
+            elif mode == "time" and obj.get("command") == "time":
+                if not self._expected_action or obj.get("action") == self._expected_action:
+                    self._result = obj
+                    self._mode = None
+                    self._event.set()
 
     def _call_fs(self, cmd: str, action: str, timeout: float = 6.0) -> dict[str, Any]:
         if not self.state.connected:
@@ -222,6 +228,184 @@ class DeviceFsClient:
     def set_stream(self, enabled: bool) -> dict[str, Any]:
         with self._rpc_lock:
             return self._call_fs(f"fs stream {'on' if enabled else 'off'}", "stream", timeout=5.0)
+
+    def _call_time(self, cmd: str, action: str, timeout: float = 4.0) -> dict[str, Any]:
+        if not self.state.connected:
+            return {"ok": False, "code": "DISCONNECTED"}
+        with self._inner_lock:
+            self._event.clear()
+            self._mode = "time"
+            self._expected_action = action
+            self._result = None
+        self.state.tx_queue.put(cmd)
+        if not self._event.wait(timeout=timeout):
+            with self._inner_lock:
+                self._mode = None
+            return {"ok": False, "code": "TIMEOUT"}
+        with self._inner_lock:
+            return dict(self._result or {"ok": False, "code": "EMPTY_REPLY"})
+
+    def get_time(self) -> dict[str, Any]:
+        with self._rpc_lock:
+            return self._call_time("time get", "get")
+
+    def sync_time(self) -> dict[str, Any]:
+        now_local = _dt.datetime.now().astimezone()
+        utc_offset = now_local.utcoffset()
+        tz_min = int(utc_offset.total_seconds() // 60) if utc_offset is not None else 0
+        epoch = int(time.time())
+        with self._rpc_lock:
+            return self._call_time(f"time set {epoch} {tz_min}", "set")
+
+    def _read_bytes_unlocked(self, device_path: str, timeout: float = 30.0) -> tuple[bool, bytes, str]:
+        if not self.state.connected:
+            return False, b"", "DISCONNECTED"
+        norm = "/" + device_path.lstrip("/")
+        with self._inner_lock:
+            self._event.clear()
+            self._mode = "sdstream"
+            self._expected_action = ""
+            self._result = None
+            self._stream_buf = bytearray()
+            self._stream_expected = 0
+            self._stream_path = norm
+            self._last_progress_ts = 0.0
+        self.state.tx_queue.put(f"sdstream {norm}")
+        if not self._event.wait(timeout=timeout):
+            with self._inner_lock:
+                self._mode = None
+            return False, b"", "TIMEOUT"
+        with self._inner_lock:
+            res = dict(self._result or {})
+            data = bytes(self._stream_buf)
+            self._stream_buf.clear()
+        if res.get("status") != "success":
+            return False, b"", str(res.get("code", "STREAM_FAILED"))
+        return True, data, ""
+
+    @staticmethod
+    def _classify_kind(kind: str) -> str:
+        k = kind.lower()
+        if "subghz" in k:
+            return "subghz"
+        if "recon" in k:
+            return "recon"
+        if k.startswith("ble_") or "airtag" in k or "flipper" in k:
+            return "ble"
+        if "gps" in k or "wardrive" in k:
+            return "gps"
+        return "wifi"
+
+    @staticmethod
+    def _day_label(date_str: str) -> str:
+        if date_str == "unsynced":
+            return "Офлайн (без синхр. времени)"
+        today = _dt.date.today()
+        if date_str == today.isoformat():
+            return f"Сегодня · {date_str}"
+        if date_str == (today - _dt.timedelta(days=1)).isoformat():
+            return f"Вчера · {date_str}"
+        return date_str
+
+    def list_sessions(self) -> dict[str, Any]:
+        if not self.state.connected:
+            return {"ok": False, "code": "DISCONNECTED", "days": []}
+        with self._rpc_lock:
+            clock = self._call_time("time get", "get", timeout=4.0)
+            root_res = self._call_fs("fs list /sessions", "list", timeout=8.0)
+            if not root_res.get("ok"):
+                if root_res.get("code") == "DIR_NOT_FOUND":
+                    return {"ok": True, "clock": clock, "days": []}
+                return {"ok": False, "code": root_res.get("code", "LIST_FAILED"), "clock": clock, "days": []}
+
+            day_dirs = [e for e in root_res.get("entries", []) if e.get("dir")]
+            day_dirs.sort(key=lambda e: (e.get("name") == "unsynced", str(e.get("name", ""))), reverse=False)
+            # Put real dates descending, unsynced at the bottom
+            real_days = sorted([e for e in day_dirs if e.get("name") != "unsynced"], key=lambda e: str(e.get("name", "")), reverse=True)
+            unsynced_days = [e for e in day_dirs if e.get("name") == "unsynced"]
+            ordered_days = real_days + unsynced_days
+
+            days_out: list[dict[str, Any]] = []
+            for d in ordered_days:
+                dname = str(d.get("name", ""))
+                dpath = str(d.get("path", f"/sessions/{dname}"))
+                dlist = self._call_fs(f"fs list {dpath}", "list", timeout=8.0)
+                if not dlist.get("ok"):
+                    continue
+                sess_dirs = sorted(
+                    [e for e in dlist.get("entries", []) if e.get("dir")],
+                    key=lambda e: str(e.get("name", "")),
+                    reverse=True,
+                )
+                sessions_out: list[dict[str, Any]] = []
+                for s in sess_dirs:
+                    sname = str(s.get("name", ""))
+                    spath = str(s.get("path", f"{dpath}/{sname}"))
+                    slist = self._call_fs(f"fs list {spath}", "list", timeout=8.0)
+                    files = slist.get("entries", []) if slist.get("ok") else []
+
+                    # Parse time & kind from folder name e.g. 14-32-08_probe
+                    parts = sname.split("_", 1)
+                    time_str = parts[0].replace("-", ":") if len(parts) >= 1 else ""
+                    kind_slug = parts[1] if len(parts) == 2 else sname
+                    report_obj: Optional[dict[str, Any]] = None
+
+                    for f in files:
+                        if not f.get("dir") and f.get("name") == "report.json":
+                            rpath = str(f.get("path", f"{spath}/report.json"))
+                            cache_key = f"{rpath}:{f.get('size', 0)}"
+                            if cache_key in self._report_cache:
+                                report_obj = self._report_cache[cache_key]
+                            else:
+                                ok_r, raw_r, _ = self._read_bytes_unlocked(rpath, timeout=12.0)
+                                if ok_r:
+                                    try:
+                                        report_obj = json.loads(raw_r.decode("utf-8", errors="replace"))
+                                        self._report_cache[cache_key] = report_obj
+                                    except Exception:
+                                        report_obj = None
+                            break
+
+                    kind_final = str(report_obj.get("kind", kind_slug)) if isinstance(report_obj, dict) else kind_slug
+                    total_size = sum(int(f.get("size", 0)) for f in files if not f.get("dir"))
+                    sessions_out.append(
+                        {
+                            "id": sname,
+                            "path": spath,
+                            "date": dname,
+                            "time": time_str,
+                            "kind": kind_final,
+                            "category": self._classify_kind(kind_final),
+                            "total_bytes": total_size,
+                            "files": files,
+                            "report": report_obj,
+                        }
+                    )
+                if sessions_out:
+                    days_out.append({"date": dname, "label": self._day_label(dname), "sessions": sessions_out})
+
+            return {"ok": True, "clock": clock, "days": days_out}
+
+    def pull_session(self, session_path: str) -> dict[str, Any]:
+        norm = "/" + session_path.strip("/")
+        if not norm.startswith("/sessions/") or ".." in norm:
+            return {"ok": False, "code": "INVALID_PATH"}
+        with self._rpc_lock:
+            slist = self._call_fs(f"fs list {norm}", "list", timeout=8.0)
+            if not slist.get("ok"):
+                return {"ok": False, "code": slist.get("code", "LIST_FAILED")}
+            pulled = []
+            errors = []
+            for entry in slist.get("entries", []):
+                if entry.get("dir"):
+                    continue
+                epath = str(entry.get("path", ""))
+                res = self._pull_unlocked(epath, self.state.captures_dir)
+                if res.get("ok"):
+                    pulled.append(res)
+                else:
+                    errors.append({"path": epath, "code": res.get("code", "ERR")})
+            return {"ok": len(errors) == 0, "path": norm, "pulled": pulled, "errors": errors}
 
     def _pull_unlocked(self, device_path: str, save_dir: Path, timeout: float = 240.0) -> dict[str, Any]:
         if not self.state.connected:
@@ -453,6 +637,17 @@ def serial_worker(state: BridgeState, mock: bool = False) -> None:
             state.push_event(state.status_snapshot())
             on_line(f"[BRIDGE] Connected to {target_port} @ {state.baud} baud")
 
+            # Auto-sync Demiurg wall-clock RTC with PC local time + timezone
+            try:
+                now_local = _dt.datetime.now().astimezone()
+                utc_offset = now_local.utcoffset()
+                tz_min = int(utc_offset.total_seconds() // 60) if utc_offset is not None else 0
+                epoch = int(time.time())
+                ser.write(f"time set {epoch} {tz_min}\n".encode("utf-8"))
+                ser.flush()
+            except Exception:
+                pass
+
             while not state.stop_event.is_set() and not state.reconnect_event.is_set():
                 # Drain outgoing CLI commands
                 while True:
@@ -516,6 +711,7 @@ def make_http_handler(state: BridgeState):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -530,6 +726,14 @@ def make_http_handler(state: BridgeState):
 
             if path == "/api/device/fs/info":
                 self._send_json(state.fs_client.info())
+                return
+
+            if path == "/api/device/time":
+                self._send_json(state.fs_client.get_time())
+                return
+
+            if path == "/api/device/sessions":
+                self._send_json(state.fs_client.list_sessions())
                 return
 
             if path == "/api/device/fs/list":
@@ -597,6 +801,15 @@ def make_http_handler(state: BridgeState):
 
             if path == "/api/device/fs/stream":
                 self._send_json(state.fs_client.set_stream(bool(body.get("enabled"))))
+                return
+
+            if path == "/api/device/time/sync":
+                self._send_json(state.fs_client.sync_time())
+                return
+
+            if path == "/api/device/sessions/pull":
+                dev_path = str(body.get("path", "")).strip()
+                self._send_json(state.fs_client.pull_session(dev_path))
                 return
 
             if path == "/api/device/fs/upload":

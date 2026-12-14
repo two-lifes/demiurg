@@ -153,8 +153,24 @@
     .badge.log { background: #14532d; color: #86efac; }
     .badge.gpx { background: #422006; color: #fcd34d; }
     .badge.dir { background: #3b2f10; color: #fbbf24; }
+    .badge.sub { background: #3b0764; color: #e9d5ff; }
+    .badge.json { background: #1e293b; color: #93c5fd; }
+    .badge.ble { background: #172554; color: #93c5fd; }
+    .badge.recon { background: #4a044e; color: #f0abfc; }
     .row-btns { display: flex; gap: 4px; flex-shrink: 0; }
     .row-btns button { padding: 3px 7px; font-size: 11px; }
+
+    .tl-filters { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
+    .tl-chip { padding: 2px 8px; font-size: 10px; border-radius: 99px; background: #111622; border: 1px solid var(--border); color: var(--muted); cursor: pointer; text-transform: uppercase; }
+    .tl-chip.active { background: #10324a; border-color: #0284c7; color: #bae6fd; }
+    .tl-day-hdr { font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--accent); padding: 6px 4px 2px; border-bottom: 1px solid var(--border); margin-top: 6px; display: flex; justify-content: space-between; }
+    .tl-day-hdr:first-child { margin-top: 0; }
+    .tl-card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; font-family: var(--mono); font-size: 11px; display: flex; flex-direction: column; gap: 5px; }
+    .tl-card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .tl-stats { color: #cbd5e1; font-size: 11px; line-height: 1.4; }
+    .tl-gps { color: var(--ok); font-size: 10px; }
+    .tl-details { display: none; background: #0b0e14; border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px; font-size: 10px; color: #94a3b8; max-height: 150px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; }
+    .tl-details.open { display: block; }
 
     @media (max-width: 920px) {
       main { grid-template-columns: 1fr; grid-template-rows: 1fr 320px; }
@@ -183,7 +199,9 @@
   </header>
 
   <div class="toolbar">
-    <button onclick="sendCmd('scanap')">Scan AP (2.4/5G)</button>
+    <button onclick="sendCmd('lanscan')">LanScan</button>
+    <button onclick="sendCmd('intel list')">Intel DB</button>
+    <button onclick="sendCmd('scanall')">Scan AP/STA (2.4/5G)</button>
     <button onclick="sendCmd('list -a')">List APs</button>
     <button onclick="sendCmd('sniffraw')">Sniff Raw</button>
     <button onclick="sendCmd('sniffbeacon')">Sniff Beacon</button>
@@ -216,7 +234,7 @@
       </div>
       <div id="console"></div>
       <form class="cmd-bar" onsubmit="submitCmd(event)">
-        <input id="cmd-input" type="text" placeholder="Введите команду Marauder (например: scanap, sniffpmkid, gpsdata, stopscan)..." autocomplete="off" />
+        <input id="cmd-input" type="text" placeholder="Введите команду Marauder (например: scanall, sniffpmkid, gpsdata, stopscan)..." autocomplete="off" />
         <button type="submit" class="accent">Send</button>
       </form>
     </section>
@@ -235,13 +253,31 @@
       <section class="card">
         <div class="card-header">
           <div class="tabs">
-            <button id="tab-device" class="tab-btn active" onclick="switchStorageTab('device')">Device Flash</button>
-            <button id="tab-pc" class="tab-btn" onclick="switchStorageTab('pc')">PC Disk</button>
+            <button id="tab-timeline" class="tab-btn active" onclick="switchStorageTab('timeline')">Timeline</button>
+            <button id="tab-device" class="tab-btn" onclick="switchStorageTab('device')">Flash</button>
+            <button id="tab-pc" class="tab-btn" onclick="switchStorageTab('pc')">PC</button>
           </div>
           <button id="stream-toggle" onclick="toggleUsbStream()" title="Live USB PCAP Stream">Stream: OFF</button>
         </div>
 
-        <div id="pane-device" style="display:flex; flex-direction:column; flex:1; min-height:0;">
+        <div id="pane-timeline" style="display:flex; flex-direction:column; flex:1; min-height:0;">
+          <div class="fs-actions">
+            <span id="tl-clock" class="fs-path" style="color:var(--ok);">RTC: —</span>
+            <button onclick="syncDeviceClock()">Sync Clock</button>
+            <button class="accent" onclick="refreshTimeline()">Refresh</button>
+          </div>
+          <div class="tl-filters">
+            <button class="tl-chip active" data-cat="all" onclick="setTimelineFilter('all', this)">All</button>
+            <button class="tl-chip" data-cat="wifi" onclick="setTimelineFilter('wifi', this)">WiFi</button>
+            <button class="tl-chip" data-cat="recon" onclick="setTimelineFilter('recon', this)">Recon</button>
+            <button class="tl-chip" data-cat="ble" onclick="setTimelineFilter('ble', this)">BLE</button>
+            <button class="tl-chip" data-cat="subghz" onclick="setTimelineFilter('subghz', this)">Sub-GHz</button>
+            <button class="tl-chip" data-cat="gps" onclick="setTimelineFilter('gps', this)">GPS</button>
+          </div>
+          <div id="timeline-list" class="captures-list"></div>
+        </div>
+
+        <div id="pane-device" style="display:none; flex-direction:column; flex:1; min-height:0;">
           <div class="fs-bar-wrap">
             <div class="fs-bar-top">
               <span id="fs-label">LittleFS · —</span>
@@ -395,22 +431,187 @@
     let lastConnected = false;
     let currentFsDir = '/';
     let usbStreamEnabled = false;
+    let currentStorageTab = 'timeline';
+    let timelineData = null;
+    let timelineFilter = 'all';
 
     function switchStorageTab(tab) {
+      currentStorageTab = tab;
+      document.getElementById('tab-timeline').classList.toggle('active', tab === 'timeline');
       document.getElementById('tab-device').classList.toggle('active', tab === 'device');
       document.getElementById('tab-pc').classList.toggle('active', tab === 'pc');
+      document.getElementById('pane-timeline').style.display = tab === 'timeline' ? 'flex' : 'none';
       document.getElementById('pane-device').style.display = tab === 'device' ? 'flex' : 'none';
       document.getElementById('pane-pc').style.display = tab === 'pc' ? 'flex' : 'none';
-      if (tab === 'device') refreshDeviceFs();
+      if (tab === 'timeline') refreshTimeline();
+      else if (tab === 'device') refreshDeviceFs();
       else refreshStatus();
+    }
+
+    function setTimelineFilter(cat, btn) {
+      timelineFilter = cat;
+      document.querySelectorAll('.tl-chip').forEach(el => el.classList.toggle('active', el === btn));
+      renderTimeline();
+    }
+
+    async function syncDeviceClock() {
+      const res = await fetch('/api/device/time/sync', { method: 'POST' }).then(r => r.json()).catch(() => ({ ok: false }));
+      if (res.ok) {
+        document.getElementById('tl-clock').textContent = `RTC: ${(res.iso || '').replace('T', ' ').slice(0, 19)} (${res.source})`;
+        appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Clock synced: ${res.iso}`);
+        refreshTimeline();
+      }
+    }
+
+    function kindBadgeClass(cat) {
+      if (cat === 'subghz') return 'sub';
+      if (cat === 'ble') return 'ble';
+      if (cat === 'recon') return 'recon';
+      if (cat === 'gps') return 'gpx';
+      return 'pcap';
+    }
+
+    function summarizeStats(report) {
+      if (!report || !report.stats) return '';
+      const parts = [];
+      for (const [k, v] of Object.entries(report.stats)) {
+        if (v !== 0 && v !== '' && v !== null && v !== undefined) {
+          parts.push(`${k}: ${v}`);
+        }
+      }
+      return parts.join(' · ');
+    }
+
+    function renderTimeline() {
+      const listEl = document.getElementById('timeline-list');
+      listEl.innerHTML = '';
+      if (!timelineData || !timelineData.ok) {
+        listEl.innerHTML = `<div style="color:#64748b;padding:12px;font-size:12px;">${(timelineData && timelineData.code) || 'Подключите Demiurg по USB...'}</div>`;
+        return;
+      }
+      const days = timelineData.days || [];
+      let shown = 0;
+      for (const day of days) {
+        const filtered = (day.sessions || []).filter(s => timelineFilter === 'all' || s.category === timelineFilter);
+        if (!filtered.length) continue;
+        const hdr = document.createElement('div');
+        hdr.className = 'tl-day-hdr';
+        hdr.innerHTML = `<span>${day.label}</span><span style="color:var(--muted);">${filtered.length}</span>`;
+        listEl.appendChild(hdr);
+
+        for (const s of filtered) {
+          shown++;
+          const card = document.createElement('div');
+          card.className = 'tl-card';
+
+          const top = document.createElement('div');
+          top.className = 'tl-card-top';
+          const left = document.createElement('div');
+          const dur = s.report && typeof s.report.duration_s === 'number' ? ` · ${s.report.duration_s}s` : '';
+          left.innerHTML = `<span class="badge ${kindBadgeClass(s.category)}">${s.kind.toUpperCase()}</span><span style="color:#e6edf3;">${s.time}</span><span style="color:var(--muted);">${dur} · ${fmtBytes(s.total_bytes || 0)}</span>`;
+
+          const btns = document.createElement('div');
+          btns.className = 'row-btns';
+          const detailsEl = document.createElement('div');
+          detailsEl.className = 'tl-details';
+
+          const btnInfo = document.createElement('button');
+          btnInfo.textContent = 'Report';
+          btnInfo.onclick = () => detailsEl.classList.toggle('open');
+          btns.appendChild(btnInfo);
+
+          const btnPull = document.createElement('button');
+          btnPull.className = 'accent';
+          btnPull.textContent = 'Pull → PC';
+          btnPull.onclick = () => pullSession(s.path);
+          btns.appendChild(btnPull);
+
+          const btnDel = document.createElement('button');
+          btnDel.className = 'stop';
+          btnDel.textContent = 'Del';
+          btnDel.onclick = async () => {
+            if (!confirm(`Удалить сессию ${s.path}?`)) return;
+            const r = await fetch('/api/device/fs/delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ path: s.path }),
+            }).then(x => x.json()).catch(() => ({ ok: false }));
+            if (r.ok) refreshTimeline();
+          };
+          btns.appendChild(btnDel);
+
+          top.appendChild(left);
+          top.appendChild(btns);
+          card.appendChild(top);
+
+          const stText = summarizeStats(s.report);
+          if (stText) {
+            const stDiv = document.createElement('div');
+            stDiv.className = 'tl-stats';
+            stDiv.textContent = stText;
+            card.appendChild(stDiv);
+          }
+
+          if (s.report && s.report.gps) {
+            const g = s.report.gps;
+            const gDiv = document.createElement('div');
+            gDiv.className = 'tl-gps';
+            gDiv.textContent = `GPS: ${g.lat}, ${g.lon}${g.cached ? ' (cached)' : ''}`;
+            card.appendChild(gDiv);
+          }
+
+          if (s.report) {
+            detailsEl.textContent = JSON.stringify(s.report, null, 2);
+          } else {
+            detailsEl.textContent = (s.files || []).map(f => `${f.name} (${fmtBytes(f.size || 0)})`).join('\n');
+          }
+          card.appendChild(detailsEl);
+          listEl.appendChild(card);
+        }
+      }
+      if (shown === 0) {
+        listEl.innerHTML = '<div style="color:#64748b;padding:12px;font-size:12px;">Сохранённых сессий пока нет. Запустите скан, снифф, Recon или Sub-GHz на Demiurg — отчёты появятся здесь по датам.</div>';
+      }
+    }
+
+    async function refreshTimeline() {
+      const listEl = document.getElementById('timeline-list');
+      listEl.innerHTML = '<div style="color:#64748b;padding:12px;font-size:12px;">Загрузка журнала сессий...</div>';
+      try {
+        const res = await fetch('/api/device/sessions').then(r => r.json());
+        timelineData = res;
+        if (res && res.clock && res.clock.ok) {
+          const c = res.clock;
+          document.getElementById('tl-clock').textContent = c.synced
+            ? `RTC: ${(c.iso || '').replace('T', ' ').slice(0, 19)} (${c.source})`
+            : 'RTC: unsynced';
+        }
+        renderTimeline();
+      } catch (e) {
+        listEl.innerHTML = `<div style="color:#f87171;padding:12px;font-size:12px;">Ошибка: ${e}</div>`;
+      }
+    }
+
+    async function pullSession(sessionPath) {
+      appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Pulling session ${sessionPath}...`);
+      const res = await fetch('/api/device/sessions/pull', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: sessionPath }),
+      }).then(r => r.json()).catch(e => ({ ok: false, code: String(e) }));
+      const n = (res.pulled || []).length;
+      appendLine(new Date().toTimeString().slice(0, 8), `[BRIDGE] Session pulled (${n} files) → captures/`);
+      refreshStatus();
     }
 
     function fileBadge(entry) {
       if (entry.dir) return '<span class="badge dir">DIR</span>';
       const n = (entry.name || '').toLowerCase();
       if (n.endsWith('.pcap')) return '<span class="badge pcap">PCAP</span>';
-      if (n.endsWith('.log') || n.endsWith('.rlog')) return '<span class="badge log">LOG</span>';
+      if (n.endsWith('.log') || n.endsWith('.rlog') || n.endsWith('.csv')) return '<span class="badge log">LOG</span>';
       if (n.endsWith('.gpx')) return '<span class="badge gpx">GPX</span>';
+      if (n.endsWith('.sub')) return '<span class="badge sub">SUB</span>';
+      if (n.endsWith('.json')) return '<span class="badge json">JSON</span>';
       if (n.endsWith('.html')) return '<span class="badge pcap">HTML</span>';
       return '<span class="badge">FILE</span>';
     }
@@ -633,7 +834,10 @@
       updateTelemetry(s.telemetry);
       updateCaptures(s.captures, s.active_capture, s.total_bytes_captured);
       if (s.connected && !lastConnected) {
-        setTimeout(() => refreshDeviceFs(), 400);
+        setTimeout(() => {
+          if (currentStorageTab === 'timeline') refreshTimeline();
+          else refreshDeviceFs();
+        }, 600);
       }
       lastConnected = !!s.connected;
     }

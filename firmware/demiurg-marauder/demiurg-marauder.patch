@@ -466,7 +466,7 @@ index 7b06b4e..7e24311 100644
  
  #endif
 diff --git a/esp32_marauder/CommandLine.cpp b/esp32_marauder/CommandLine.cpp
-index 971c6dd..eca0d19 100644
+index 971c6dd..167e527 100644
 --- a/esp32_marauder/CommandLine.cpp
 +++ b/esp32_marauder/CommandLine.cpp
 @@ -1,6 +1,12 @@
@@ -873,7 +873,7 @@ index 971c6dd..eca0d19 100644
    else if (cmd_args.get(0) == BACKUP_SPIFFS_CMD ||
             cmd_args.get(0) == BACKUP_STATUS_CMD ||
             cmd_args.get(0) == RESTORE_SPIFFS_CMD) {
-@@ -839,6 +1188,51 @@ void CommandLine::runCommand(String input) {
+@@ -839,6 +1188,106 @@ void CommandLine::runCommand(String input) {
    else if (cmd_args.get(0) == REBOOT_CMD)
      ESP.restart();
  
@@ -899,6 +899,61 @@ index 971c6dd..eca0d19 100644
 +    String sub = cmd_args.size() > 1 ? cmd_args.get(1) : "";
 +    String arg = cmd_args.size() > 2 ? cmd_args.get(2) : "";
 +    demiurg_intel_obj.handleCliCommand(sub, arg);
++    return;
++  }
++  else if (cmd_args.get(0) == "profile") {
++    String sub = cmd_args.size() > 1 ? cmd_args.get(1) : "show";
++    String val = "";
++    for (int i = 2; i < cmd_args.size(); ++i) {
++      if (i > 2) val += " ";
++      val += cmd_args.get(i);
++    }
++    if (sub == "home") {
++      if (val == "clear" || val.length() == 0) {
++        settings_obj.setHomeWifiSsid("");
++        Serial.println(F("[PROFILE] Home WiFi cleared"));
++      } else {
++        settings_obj.setHomeWifiSsid(val);
++        Serial.println("[PROFILE] Home WiFi set -> " + val);
++      }
++    } else if (sub == "target") {
++      if (val == "clear" || val.length() == 0) {
++        settings_obj.setTargetWifiSsid("");
++        Serial.println(F("[PROFILE] Target WiFi cleared"));
++      } else {
++        settings_obj.setTargetWifiSsid(val);
++        Serial.println("[PROFILE] Target WiFi set -> " + val);
++      }
++    } else if (sub == "switch") {
++      const String h = settings_obj.getHomeWifiSsid();
++      const String t = settings_obj.getTargetWifiSsid();
++      const bool conn = (WiFi.status() == WL_CONNECTED);
++      const String cur = conn ? WiFi.SSID() : "";
++      String next_ssid = "";
++      if (conn && h.length() > 0 && cur == h && t.length() > 0) next_ssid = t;
++      else if (conn && t.length() > 0 && cur == t && h.length() > 0) next_ssid = h;
++      else if (h.length() > 0) next_ssid = h;
++      else if (t.length() > 0) next_ssid = t;
++
++      if (next_ssid.length() == 0) {
++        Serial.println(F("[PROFILE] Set Home or Target WiFi first."));
++      } else {
++        String pw;
++        if (settings_obj.findSavedWifiPassword(next_ssid, pw)) {
++          Serial.println("[PROFILE] Switching WiFi -> " + next_ssid);
++          wifi_scan_obj.joinWiFi(next_ssid, pw, false, false);
++        } else {
++          Serial.println("[PROFILE] No saved password for " + next_ssid);
++        }
++      }
++    } else {
++      const String h = settings_obj.getHomeWifiSsid();
++      const String t = settings_obj.getTargetWifiSsid();
++      Serial.printf("[PROFILE] Home=%s | Target=%s | Connected=%s\n",
++                    h.length() ? h.c_str() : "-",
++                    t.length() ? t.c_str() : "-",
++                    (WiFi.status() == WL_CONNECTED) ? WiFi.SSID().c_str() : "offline");
++    }
 +    return;
 +  }
 +  else if (cmd_args.get(0) == "flashbang") {
@@ -8652,7 +8707,7 @@ index 0000000..549b11f
 +#endif // DEMIURG_MARAUDER_OVERRIDE
 diff --git a/esp32_marauder/DemiurgIntel.h b/esp32_marauder/DemiurgIntel.h
 new file mode 100644
-index 0000000..6cb96df
+index 0000000..c9f502a
 --- /dev/null
 +++ b/esp32_marauder/DemiurgIntel.h
 @@ -0,0 +1,97 @@
@@ -8695,15 +8750,15 @@ index 0000000..6cb96df
 +  uint16_t seen_count;
 +  uint32_t first_seen_utc;
 +  uint32_t last_seen_utc;
-+  char     hostname[28];
-+  char     model[24];
-+  char     vendor[16];
-+  char     os_guess[14];
++  char     hostname[24];
++  char     model[20];
++  char     vendor[14];
++  char     os_guess[12];
 +};
 +
 +class DemiurgIntel {
 +public:
-+  static constexpr size_t kMaxDevices = 128;
++  static constexpr size_t kMaxDevices = 64;
 +
 +  void begin();
 +  bool saveIfDirty();
@@ -30292,6 +30347,28 @@ index 5e4d853..857b75a 100644
  };
  #endif
  #endif
+diff --git a/esp32_marauder/EvilPortal.cpp b/esp32_marauder/EvilPortal.cpp
+index 76fc43f..27e0377 100644
+--- a/esp32_marauder/EvilPortal.cpp
++++ b/esp32_marauder/EvilPortal.cpp
+@@ -54,7 +54,16 @@ void EvilPortal::cleanup() {
+   // cycle leaked the DNS socket + AP netif and the web handlers grew unbounded (see
+   // the register-once guard in startAP()).
+   this->dnsServer.stop();
+-  WiFi.softAPdisconnect(true);
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    // In Arduino-ESP32 3.x, WiFi.softAPdisconnect(true) calls AP.clear() -> AP.begin(),
++    // which spins up a brand-new SoftAP (ieee80211_hostap_attach) even when AP was OFF!
++    // Only tear down SoftAP when AP mode is actually active.
++    if ((WiFi.getMode() & WIFI_MODE_AP) != 0) {
++      WiFi.AP.end();
++    }
++  #else
++    WiFi.softAPdisconnect(true);
++  #endif
+ 
+   free(index_html);
+   index_html = nullptr;
 diff --git a/esp32_marauder/GpsInterface.cpp b/esp32_marauder/GpsInterface.cpp
 index d7a158c..916899b 100644
 --- a/esp32_marauder/GpsInterface.cpp
@@ -30683,7 +30760,7 @@ index 4003e9b..ae04b07 100644
      type_t type_flag = GPSTYPE_NATIVE;
  
 diff --git a/esp32_marauder/MenuFunctions.cpp b/esp32_marauder/MenuFunctions.cpp
-index 8b9bfe8..a19aacc 100644
+index 8b9bfe8..ae29437 100644
 --- a/esp32_marauder/MenuFunctions.cpp
 +++ b/esp32_marauder/MenuFunctions.cpp
 @@ -7,6 +7,11 @@
@@ -30725,7 +30802,78 @@ index 8b9bfe8..a19aacc 100644
    uint16_t max_offset = 0;
  
    #ifdef HAS_MINI_SCREEN
-@@ -172,6 +186,298 @@ void MenuFunctions::updateMenuMarquee(uint32_t current_time) {
+@@ -136,6 +150,70 @@ void MenuFunctions::updateMenuMarquee(uint32_t current_time) {
+                             (wifi_scan_obj.currentScanMode == WIFI_CONNECTED) ||
+                             (wifi_scan_obj.currentScanMode == OTA_UPDATE);
+ 
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    // Always-running small SSID indicator (with continuous marquee if >24 chars)
++    // to the right of the "WiFi" row on the Main Menu.
++    static bool     s_wifi_conn = false;
++    static String   s_wifi_ssid = "";
++    static uint16_t s_wifi_off  = 0;
++    static uint32_t s_wifi_ms   = 0;
++    if (menu_visible && current_menu == &mainMenu && current_menu->list && current_menu->list->size() > 0) {
++      int wifi_idx = -1;
++      for (int i = menu_start_index; i < min(menu_start_index + BUTTON_SCREEN_LIMIT, current_menu->list->size()); ++i) {
++        if (current_menu->list->get(i).icon == WIFI) { wifi_idx = i; break; }
++      }
++      if (wifi_idx >= 0) {
++        const bool conn = (WiFi.status() == WL_CONNECTED);
++        String ssid = conn ? WiFi.SSID() : "";
++        if (conn && ssid.length() == 0) ssid = wifi_scan_obj.connected_network;
++        const bool is_sel = (current_menu->selected == (uint16_t)wifi_idx);
++        const int b = wifi_idx - menu_start_index;
++        constexpr size_t kMaxSsidChars = 24;
++
++        bool need_draw = false;
++        if (conn != s_wifi_conn || ssid != s_wifi_ssid) {
++          s_wifi_conn = conn;
++          s_wifi_ssid = ssid;
++          s_wifi_off  = 0;
++          s_wifi_ms   = current_time;
++          need_draw   = true;
++        } else if (conn && ssid.length() > kMaxSsidChars && (current_time - s_wifi_ms >= 220)) {
++          s_wifi_ms = current_time;
++          s_wifi_off = (uint16_t)((s_wifi_off + 1) % (ssid.length() + 3));
++          need_draw = true;
++        }
++
++        if (need_draw) {
++          auto& t = display_obj.tft;
++          const int16_t row_cy = KEY_Y + b * (KEY_H + KEY_SPACING_Y);
++          const uint16_t row_col = this->getColor(current_menu->list->get(wifi_idx).color);
++          const uint16_t bg = is_sel ? row_col : TFT_BLACK;
++          const uint16_t fg = is_sel ? TFT_BLACK : TFT_GREEN;
++          t.fillRect(84, row_cy - 5, SCREEN_WIDTH - 88, 11, bg);
++          if (conn && ssid.length() > 0) {
++            t.setFreeFont(NULL);
++            t.setTextSize(1);
++            t.setTextWrap(false);
++            t.setTextColor(fg, bg);
++            if (ssid.length() <= kMaxSsidChars) {
++              t.drawRightString(ssid, SCREEN_WIDTH - 8, row_cy - 3, 1);
++            } else {
++              String loop_s = ssid + "   ";
++              const size_t period = loop_s.length();
++              char win[kMaxSsidChars + 1];
++              for (size_t k = 0; k < kMaxSsidChars; ++k) {
++                win[k] = loop_s[(s_wifi_off + k) % period];
++              }
++              win[kMaxSsidChars] = '\0';
++              t.setCursor(88, row_cy - 3);
++              t.print(win);
++            }
++          }
++        }
++      }
++    }
++  #endif
++
+   if (!menu_visible || !current_menu || !current_menu->list ||
+       current_menu->list->size() == 0 || current_menu->selected >= current_menu->list->size()) {
+     marquee_menu = nullptr;
+@@ -172,6 +250,354 @@ void MenuFunctions::updateMenuMarquee(uint32_t current_time) {
    );
  }
  
@@ -30794,6 +30942,8 @@ index 8b9bfe8..a19aacc 100644
 +  static int last_wifi_ok = -1;
 +  static int last_wifi_bars = -1;
 +  static int last_sd_act = -1;
++  static int last_home_st = -1;
++  static int last_targ_st = -1;
 +
 +  int used = 0;
 +  int vis = 0;
@@ -30810,6 +30960,35 @@ index 8b9bfe8..a19aacc 100644
 +  #endif
 +
 +  const bool wifi_ok = (WiFi.status() == WL_CONNECTED);
++  const String cur_ssid = wifi_ok ? WiFi.SSID() : "";
++  const String home_ssid = settings_obj.getHomeWifiSsid();
++  const String targ_ssid = settings_obj.getTargetWifiSsid();
++
++  // 0=hidden, 1=set/offline, 2=in-range, 3=connected
++  int home_st = 0;
++  if (home_ssid.length() > 0) {
++    if (wifi_ok && cur_ssid == home_ssid) home_st = 3;
++    else {
++      home_st = 1;
++      if (access_points) {
++        for (int i = 0; i < access_points->size(); ++i) {
++          if (access_points->get(i).essid == home_ssid) { home_st = 2; break; }
++        }
++      }
++    }
++  }
++  int targ_st = 0;
++  if (targ_ssid.length() > 0) {
++    if (wifi_ok && cur_ssid == targ_ssid) targ_st = 3;
++    else {
++      targ_st = 1;
++      if (access_points) {
++        for (int i = 0; i < access_points->size(); ++i) {
++          if (access_points->get(i).essid == targ_ssid) { targ_st = 2; break; }
++        }
++      }
++    }
++  }
 +  int wifi_bars = 0;
 +  if (wifi_ok) {
 +    const int32_t rssi = WiFi.RSSI();
@@ -30830,7 +31009,9 @@ index 8b9bfe8..a19aacc 100644
 +      (int)has_fix == last_fix &&
 +      (int)wifi_ok == last_wifi_ok &&
 +      wifi_bars == last_wifi_bars &&
-+      sd_act == last_sd_act) {
++      sd_act == last_sd_act &&
++      home_st == last_home_st &&
++      targ_st == last_targ_st) {
 +    return;
 +  }
 +  last_used = used;
@@ -30839,6 +31020,8 @@ index 8b9bfe8..a19aacc 100644
 +  last_wifi_ok = (int)wifi_ok;
 +  last_wifi_bars = wifi_bars;
 +  last_sd_act = sd_act;
++  last_home_st = home_st;
++  last_targ_st = targ_st;
 +
 +  auto& t = display_obj.tft;
 +  t.fillRect(0, 0, SCREEN_WIDTH, STATUS_BAR_WIDTH, TFT_BLACK);
@@ -30856,6 +31039,27 @@ index 8b9bfe8..a19aacc 100644
 +  t.setTextSize(1);
 +  t.setTextColor(txt_col, TFT_BLACK);
 +  t.drawString(buf, 26, 6, 1);
++
++  // Center-right: Home [H] & Target [T] profile status pills (x=136..177)
++  auto drawProfPill = [&](int16_t px, char ch, int st, uint16_t active_col, uint16_t seen_bg) {
++    if (st <= 0) return;
++    if (st == 3) {
++      t.fillRoundRect(px, 3, 18, 13, 2, active_col);
++      t.setTextColor((active_col == TFT_GREEN) ? TFT_BLACK : TFT_WHITE, active_col);
++      t.drawChar(ch, px + 6, 6);
++    } else if (st == 2) {
++      t.fillRoundRect(px, 3, 18, 13, 2, seen_bg);
++      t.drawRoundRect(px, 3, 18, 13, 2, active_col);
++      t.setTextColor(active_col, seen_bg);
++      t.drawChar(ch, px + 6, 6);
++    } else {
++      t.drawRoundRect(px, 3, 18, 13, 2, 0x3186);
++      t.setTextColor(0x632C, TFT_BLACK);
++      t.drawChar(ch, px + 6, 6);
++    }
++  };
++  drawProfPill(136, 'H', home_st, TFT_GREEN, 0x0220);
++  drawProfPill(158, 'T', targ_st, TFT_RED,   0x4000);
 +
 +  // Right-center: microSD activity icon (RED=write, GREEN=read, hidden when idle)
 +  if (sd_act == 2) {
@@ -31024,7 +31228,7 @@ index 8b9bfe8..a19aacc 100644
  void MenuFunctions::buttonNotSelected(int b, int x) {
    if (x == -1)
      x = b;
-@@ -189,15 +495,23 @@ void MenuFunctions::buttonNotSelected(int b, int x) {
+@@ -189,16 +615,44 @@ void MenuFunctions::buttonNotSelected(int b, int x) {
    #ifdef HAS_FULL_SCREEN
      display_obj.tft.setFreeFont(MENU_FONT);
      display_obj.key[b].initButton(&display_obj.tft, KEY_X, KEY_Y + b * (KEY_H + KEY_SPACING_Y), KEY_W, KEY_H, TFT_BLACK, TFT_BLACK, color, (char*)"", KEY_TEXTSIZE);
@@ -31054,9 +31258,30 @@ index 8b9bfe8..a19aacc 100644
 +      #endif
 +    }
      display_obj.tft.setFreeFont(NULL);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      if (current_menu == &mainMenu && current_menu->list->get(x).icon == WIFI && WiFi.status() == WL_CONNECTED) {
++        String ssid = WiFi.SSID();
++        if (ssid.length() == 0) ssid = wifi_scan_obj.connected_network;
++        if (ssid.length() > 0) {
++          const int16_t row_cy = KEY_Y + b * (KEY_H + KEY_SPACING_Y);
++          auto& t = display_obj.tft;
++          t.setFreeFont(NULL);
++          t.setTextSize(1);
++          t.setTextWrap(false);
++          t.setTextColor(TFT_GREEN, TFT_BLACK);
++          if (ssid.length() <= 24) {
++            t.drawRightString(ssid, SCREEN_WIDTH - 8, row_cy - 3, 1);
++          } else {
++            t.setCursor(88, row_cy - 3);
++            t.print(ssid.substring(0, 24));
++          }
++        }
++      }
++    #endif
    #endif
  }
-@@ -220,31 +534,232 @@ void MenuFunctions::buttonSelected(int b, int x, uint16_t text_offset) {
+ 
+@@ -220,31 +674,250 @@ void MenuFunctions::buttonSelected(int b, int x, uint16_t text_offset) {
      if (current_menu->list->get(x).icon == SETTINGS && current_menu->list->get(x).color == TFTLIGHTGREY) {
        uint16_t setting_color = current_menu->list->get(x).selected ? TFT_GREEN : TFT_RED;
        display_obj.key[b].initButton(&display_obj.tft, KEY_X, KEY_Y + b * (KEY_H + KEY_SPACING_Y), KEY_W, KEY_H, TFT_BLACK, TFT_LIGHTGREY, setting_color, (char*)"", KEY_TEXTSIZE);
@@ -31092,6 +31317,24 @@ index 8b9bfe8..a19aacc 100644
 +      if ((current_menu->list->get(x).name != text09) && (current_menu->list->get(x).icon != 255)) {
 +        #ifdef DEMIURG_MARAUDER_OVERRIDE
 +          drawDemiurgIcon(KEY_Y + (b * (KEY_H + KEY_SPACING_Y)), current_menu->list->get(x).icon, TFT_BLACK, color);
++          if (current_menu == &mainMenu && current_menu->list->get(x).icon == WIFI && WiFi.status() == WL_CONNECTED) {
++            String ssid = WiFi.SSID();
++            if (ssid.length() == 0) ssid = wifi_scan_obj.connected_network;
++            if (ssid.length() > 0) {
++              const int16_t row_cy = KEY_Y + b * (KEY_H + KEY_SPACING_Y);
++              auto& t = display_obj.tft;
++              t.setFreeFont(NULL);
++              t.setTextSize(1);
++              t.setTextWrap(false);
++              t.setTextColor(TFT_BLACK, color);
++              if (ssid.length() <= 24) {
++                t.drawRightString(ssid, SCREEN_WIDTH - 8, row_cy - 3, 1);
++              } else {
++                t.setCursor(88, row_cy - 3);
++                t.print(ssid.substring(0, 24));
++              }
++            }
++          }
 +        #else
 +          display_obj.tft.drawXBitmap(0,
 +                                      KEY_Y + (b * (KEY_H + KEY_SPACING_Y)) - (ICON_H / 2),
@@ -31302,7 +31545,7 @@ index 8b9bfe8..a19aacc 100644
      // Draw lines to show each menu button
      for (int i = 0; i < 3; i++) {
  
-@@ -321,7 +836,13 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -321,7 +994,13 @@ void MenuFunctions::main(uint32_t currentTime)
        (wifi_scan_obj.currentScanMode == WIFI_SCAN_GPS_DATA) ||
        (wifi_scan_obj.currentScanMode == GPS_POI) ||
        (wifi_scan_obj.currentScanMode == GPS_TRACKER) ||
@@ -31317,7 +31560,7 @@ index 8b9bfe8..a19aacc 100644
      if (wifi_scan_obj.orient_display) {
        this->orientDisplay();
        wifi_scan_obj.orient_display = false;
-@@ -358,6 +879,12 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -358,6 +1037,12 @@ void MenuFunctions::main(uint32_t currentTime)
  
    this->updateMenuMarquee(currentTime);
  
@@ -31330,7 +31573,7 @@ index 8b9bfe8..a19aacc 100644
  
    boolean pressed = false;
    // This is code from bodmer's keypad example
-@@ -382,7 +909,13 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -382,7 +1067,13 @@ void MenuFunctions::main(uint32_t currentTime)
  	  (wifi_scan_obj.currentScanMode != WIFI_ATTACK_FUNNY_BEACON) &&
        (wifi_scan_obj.currentScanMode != WIFI_ATTACK_RICK_ROLL))
      #if defined(MARAUDER_V8)
@@ -31345,7 +31588,7 @@ index 8b9bfe8..a19aacc 100644
      #endif
      display_obj.displayBuffer();
  
-@@ -424,7 +957,7 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -424,7 +1115,7 @@ void MenuFunctions::main(uint32_t currentTime)
  
  
    // Brightness gesture: hold top or bottom zone 1.5s to enter brightness mode
@@ -31354,7 +31597,7 @@ index 8b9bfe8..a19aacc 100644
      bool touching_menu_control = false;
      if (pressed) {
        for (uint8_t b = BUTTON_ARRAY_LEN; b < BUTTON_ARRAY_LEN + 3; b++) {
-@@ -460,8 +993,8 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -460,8 +1151,8 @@ void MenuFunctions::main(uint32_t currentTime)
      }
    #endif
  
@@ -31365,7 +31608,7 @@ index 8b9bfe8..a19aacc 100644
      if (pressed &&
          (wifi_scan_obj.currentScanMode == WIFI_SCAN_WAR_DRIVE ||
           wifi_scan_obj.currentScanMode == WIFI_SCAN_STATION_WAR_DRIVE)) {
-@@ -488,8 +1021,8 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -488,8 +1179,8 @@ void MenuFunctions::main(uint32_t currentTime)
      }
    #endif
  
@@ -31376,7 +31619,7 @@ index 8b9bfe8..a19aacc 100644
      if ((wifi_scan_obj.currentScanMode != WIFI_SCAN_OFF) &&
          (pressed) &&
          (!front_control_touch) &&
-@@ -500,7 +1033,14 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -500,7 +1191,14 @@ void MenuFunctions::main(uint32_t currentTime)
          (wifi_scan_obj.currentScanMode != WIFI_SCAN_GPS_DATA) &&
          (wifi_scan_obj.currentScanMode != GPS_POI) &&
          (wifi_scan_obj.currentScanMode != GPS_TRACKER) &&
@@ -31392,7 +31635,7 @@ index 8b9bfe8..a19aacc 100644
      {
        #if defined(HAS_CSI_MOTION)
          if (wifi_scan_obj.currentScanMode == WIFI_SCAN_CSI_MOTION) {
-@@ -749,17 +1289,19 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -749,17 +1447,19 @@ void MenuFunctions::main(uint32_t currentTime)
          (wifi_scan_obj.currentScanMode != WIFI_ATTACK_SLEEP_TARGETED) &&
          (wifi_scan_obj.currentScanMode != WIFI_ATTACK_SAE_COMMIT) &&
          (wifi_scan_obj.currentScanMode != WIFI_ATTACK_MIMIC) &&
@@ -31422,7 +31665,7 @@ index 8b9bfe8..a19aacc 100644
          (wifi_scan_obj.currentScanMode != WIFI_ATTACK_RICK_ROLL))
      {
        // Need this to set all keys to false
-@@ -771,50 +1313,270 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -771,50 +1471,270 @@ void MenuFunctions::main(uint32_t currentTime)
          }
        }*/
  
@@ -31727,7 +31970,7 @@ index 8b9bfe8..a19aacc 100644
                current_menu->selected--;
                // Page up
                if (current_menu->selected < this->menu_start_index) {
-@@ -832,9 +1594,11 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -832,9 +1752,11 @@ void MenuFunctions::main(uint32_t currentTime)
                  this->buildButtons(current_menu, current_menu->selected + 1 - BUTTON_SCREEN_LIMIT);
                  this->displayCurrentMenu(current_menu->selected + 1 - BUTTON_SCREEN_LIMIT);
                }
@@ -31742,7 +31985,7 @@ index 8b9bfe8..a19aacc 100644
              }
            }
            else if ((wifi_scan_obj.currentScanMode == WIFI_PACKET_MONITOR) ||
-@@ -878,7 +1642,9 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -878,7 +1800,9 @@ void MenuFunctions::main(uint32_t currentTime)
            if ((wifi_scan_obj.currentScanMode == WIFI_SCAN_OFF) ||
                (wifi_scan_obj.currentScanMode == WIFI_CONNECTED) ||
                (wifi_scan_obj.currentScanMode == OTA_UPDATE)) {
@@ -31753,7 +31996,7 @@ index 8b9bfe8..a19aacc 100644
                current_menu->selected++;
                // Page down
                if (current_menu->selected - this->menu_start_index >= BUTTON_SCREEN_LIMIT) {
-@@ -892,7 +1658,7 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -892,7 +1816,7 @@ void MenuFunctions::main(uint32_t currentTime)
              }
              // Loop to beginning
              else {
@@ -31762,7 +32005,7 @@ index 8b9bfe8..a19aacc 100644
                  current_menu->selected = 0;
                  this->buildButtons(current_menu);
                  this->displayCurrentMenu();
-@@ -944,7 +1710,9 @@ void MenuFunctions::main(uint32_t currentTime)
+@@ -944,7 +1868,9 @@ void MenuFunctions::main(uint32_t currentTime)
            }
          }
          if(menu_button == SELECT_BUTTON) {
@@ -31773,7 +32016,7 @@ index 8b9bfe8..a19aacc 100644
          }
          else {
            if ((wifi_scan_obj.currentScanMode == WIFI_SCAN_OFF) ||
-@@ -1345,6 +2113,10 @@ void MenuFunctions::battery2(bool initial)
+@@ -1345,6 +2271,10 @@ void MenuFunctions::battery2(bool initial)
  
  void MenuFunctions::updateStatusBar()
  {
@@ -31784,7 +32027,7 @@ index 8b9bfe8..a19aacc 100644
    display_obj.tft.setTextSize(1);
  
    bool status_changed = false;
-@@ -1550,6 +2322,10 @@ void MenuFunctions::updateStatusBar()
+@@ -1550,6 +2480,10 @@ void MenuFunctions::updateStatusBar()
  
  void MenuFunctions::drawStatusBar()
  {
@@ -31795,7 +32038,7 @@ index 8b9bfe8..a19aacc 100644
    display_obj.tft.setTextSize(1);
    #ifdef HAS_MINI_SCREEN
      display_obj.tft.setFreeFont(NULL);
-@@ -2248,6 +3024,12 @@ void MenuFunctions::RunSetup()
+@@ -2248,6 +3182,12 @@ void MenuFunctions::RunSetup()
        gpsInfoMenu.list = new LinkedList<MenuNode>();
      }
    #endif
@@ -31808,7 +32051,7 @@ index 8b9bfe8..a19aacc 100644
  
    // Device menu stuff
    failedUpdateMenu.list = new LinkedList<MenuNode>();
-@@ -2329,7 +3111,11 @@ void MenuFunctions::RunSetup()
+@@ -2329,7 +3269,11 @@ void MenuFunctions::RunSetup()
    reconMenu.buildKind = MenuBuildKind::RECON;
  
    // Work menu names
@@ -31821,7 +32064,7 @@ index 8b9bfe8..a19aacc 100644
    reconMenu.name = "Recon";
    wifiMenu.name = text_table1[7];
    deviceMenu.name = text_table1[9];
-@@ -2387,6 +3173,10 @@ void MenuFunctions::RunSetup()
+@@ -2387,6 +3331,10 @@ void MenuFunctions::RunSetup()
      gpsInfoMenu.name = "GPS Data";
      //wardrivingMenu.name = "Wardriving";
    #endif
@@ -31832,7 +32075,7 @@ index 8b9bfe8..a19aacc 100644
    htmlMenu.name = "EP HTML List";
    miniKbMenu.name = "Mini Keyboard";
  
-@@ -2426,6 +3216,12 @@ void MenuFunctions::RunSetup()
+@@ -2426,6 +3374,12 @@ void MenuFunctions::RunSetup()
    this->addNodes(&evilPortalMenu, text09, TFTLIGHTGREY, 0, [this]() {
      this->changeMenu(evilPortalMenu.parentMenu, true);
    });
@@ -31845,7 +32088,7 @@ index 8b9bfe8..a19aacc 100644
    this->addNodes(&evilPortalMenu, "AP Config", TFTMAGENTA, SD_UPDATE, [this]() {
      if (evil_portal_obj.setAPFromConfig()) {
        attack_plan_scope = "AP Config";
-@@ -2434,12 +3230,6 @@ void MenuFunctions::RunSetup()
+@@ -2434,12 +3388,6 @@ void MenuFunctions::RunSetup()
      else
        this->changeMenu(&evilPortalMenu, true);
    });
@@ -31858,37 +32101,42 @@ index 8b9bfe8..a19aacc 100644
  
    // WiFi General menu is populated on demand.
    wifiGeneralMenu.parentMenu = &wifiMenu;
-@@ -2464,14 +3254,6 @@ void MenuFunctions::RunSetup()
+@@ -2464,6 +3412,14 @@ void MenuFunctions::RunSetup()
    this->addNodes(&saveFileMenu, text09, TFTLIGHTGREY, 0, [this]() {
      this->changeMenu(saveFileMenu.parentMenu, true);
    });
--  this->addNodes(&saveFileMenu, "Save SSIDs", TFTCYAN, SD_UPDATE, [this]() {
--    this->changeMenu(&saveSSIDsMenu, true);
--    wifi_scan_obj.RunSaveSSIDList(true);
--  });
--  this->addNodes(&saveFileMenu, "Load SSIDs", TFTSKYBLUE, SD_UPDATE, [this]() {
--    this->changeMenu(&loadSSIDsMenu, true);
--    wifi_scan_obj.RunLoadSSIDList();
--  });
-   this->addNodes(&saveFileMenu, "Save APs", TFTNAVY, SD_UPDATE, [this]() {
-     this->changeMenu(&saveAPsMenu, true);
-     wifi_scan_obj.RunSaveAPList();
-@@ -2480,6 +3262,14 @@ void MenuFunctions::RunSetup()
-     this->changeMenu(&loadAPsMenu, true);
-     wifi_scan_obj.RunLoadAPList();
++  this->addNodes(&saveFileMenu, "Save APs", TFTNAVY, SD_UPDATE, [this]() {
++    this->changeMenu(&saveAPsMenu, true);
++    wifi_scan_obj.RunSaveAPList();
++  });
++  this->addNodes(&saveFileMenu, "Load APs", TFTBLUE, SD_UPDATE, [this]() {
++    this->changeMenu(&loadAPsMenu, true);
++    wifi_scan_obj.RunLoadAPList();
++  });
+   this->addNodes(&saveFileMenu, "Save SSIDs", TFTCYAN, SD_UPDATE, [this]() {
+     this->changeMenu(&saveSSIDsMenu, true);
+     wifi_scan_obj.RunSaveSSIDList(true);
+@@ -2472,17 +3428,9 @@ void MenuFunctions::RunSetup()
+     this->changeMenu(&loadSSIDsMenu, true);
+     wifi_scan_obj.RunLoadSSIDList();
    });
-+  this->addNodes(&saveFileMenu, "Save SSIDs", TFTCYAN, SD_UPDATE, [this]() {
-+    this->changeMenu(&saveSSIDsMenu, true);
-+    wifi_scan_obj.RunSaveSSIDList(true);
-+  });
-+  this->addNodes(&saveFileMenu, "Load SSIDs", TFTSKYBLUE, SD_UPDATE, [this]() {
-+    this->changeMenu(&loadSSIDsMenu, true);
-+    wifi_scan_obj.RunLoadSSIDList();
-+  });
-   this->addNodes(&saveFileMenu, "Save Airtags", TFTWHITE, SD_UPDATE, [this]() {
+-  this->addNodes(&saveFileMenu, "Save APs", TFTNAVY, SD_UPDATE, [this]() {
++  this->addNodes(&saveFileMenu, "Save Airtags", TFTWHITE, SD_UPDATE, [this]() {
      this->changeMenu(&saveAPsMenu, true);
-     wifi_scan_obj.RunSaveATList();
-@@ -2532,16 +3322,46 @@ void MenuFunctions::RunSetup()
+-    wifi_scan_obj.RunSaveAPList();
+-  });
+-  this->addNodes(&saveFileMenu, "Load APs", TFTBLUE, SD_UPDATE, [this]() {
+-    this->changeMenu(&loadAPsMenu, true);
+-    wifi_scan_obj.RunLoadAPList();
+-  });
+-  this->addNodes(&saveFileMenu, "Save Airtags", TFTWHITE, SD_UPDATE, [this]() {
+-    this->changeMenu(&saveAPsMenu, true);
+-    wifi_scan_obj.RunSaveATList();
++    wifi_scan_obj.RunSaveATList();
+   });
+   this->addNodes(&saveFileMenu, "Load Airtags", TFTWHITE, SD_UPDATE, [this]() {
+     this->changeMenu(&loadAPsMenu, true);
+@@ -2532,16 +3480,46 @@ void MenuFunctions::RunSetup()
          this->changeMenu(gpsPOIMenu.parentMenu, true);
        });
        this->addNodes(&gpsPOIMenu, "Mark POI", TFTCYAN, GPS_MENU, [this]() {
@@ -31945,7 +32193,7 @@ index 8b9bfe8..a19aacc 100644
        });
  
        // GPS Info Menu
-@@ -3554,154 +4374,109 @@ void MenuFunctions::buildWiFiGeneralMenu()
+@@ -3554,155 +4532,274 @@ void MenuFunctions::buildWiFiGeneralMenu()
    this->addNodes(&wifiGeneralMenu, text09, TFTLIGHTGREY, 0, [this]() {
      this->changeMenu(wifiGeneralMenu.parentMenu, true);
    });
@@ -31957,34 +32205,123 @@ index 8b9bfe8..a19aacc 100644
 -	//Add Select probe ssid
 -  this->addNodes(&wifiGeneralMenu, text_table1[65], TFTCYAN, KEYBOARD_ICO, [this]() {
 -    selectProbeSSIDsMenu.list->clear();
-+  // 1. Join WiFi
-+  this->addNodes(&wifiGeneralMenu, "Join WiFi", TFTWHITE, KEYBOARD_ICO, [this](){
++  // 0. Quick Switcher: Home <-> Target Wi-Fi
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    {
++      const String h_ssid = settings_obj.getHomeWifiSsid();
++      const String t_ssid = settings_obj.getTargetWifiSsid();
++      const bool conn_now = (WiFi.status() == WL_CONNECTED);
++      const String cur_now = conn_now ? WiFi.SSID() : "";
++      String sw_label = "Switch H/T WiFi";
++      uint16_t sw_col = TFTYELLOW;
++      if (conn_now && h_ssid.length() > 0 && cur_now == h_ssid && t_ssid.length() > 0) {
++        sw_label = "Switch -> Target";
++        sw_col = TFTRED;
++      } else if (conn_now && t_ssid.length() > 0 && cur_now == t_ssid && h_ssid.length() > 0) {
++        sw_label = "Switch -> Home";
++        sw_col = TFTGREEN;
++      } else if (h_ssid.length() > 0) {
++        sw_label = "Connect Home";
++        sw_col = TFTGREEN;
++      } else if (t_ssid.length() > 0) {
++        sw_label = "Connect Target";
++        sw_col = TFTRED;
++      }
++      this->addNodes(&wifiGeneralMenu, sw_label.c_str(), sw_col, WIFI, [this]() {
++        const String hs = settings_obj.getHomeWifiSsid();
++        const String ts = settings_obj.getTargetWifiSsid();
++        const bool cn = (WiFi.status() == WL_CONNECTED);
++        const String cur = cn ? WiFi.SSID() : "";
++        String next = "";
++        if (cn && hs.length() > 0 && cur == hs && ts.length() > 0) next = ts;
++        else if (cn && ts.length() > 0 && cur == ts && hs.length() > 0) next = hs;
++        else if (hs.length() > 0) next = hs;
++        else if (ts.length() > 0) next = ts;
++
++        if (next.length() == 0) {
++          display_obj.clearScreen();
++          display_obj.tft.setFreeFont(NULL);
++          display_obj.tft.setTextSize(1);
++          display_obj.tft.setTextColor(TFT_ORANGE, TFT_BLACK);
++          display_obj.tft.drawCentreString("Set Home or Target WiFi first", SCREEN_WIDTH / 2, 130, 1);
++          delay(1200);
++          this->changeMenu(&wifiGeneralMenu, true);
++          return;
++        }
++        String pw;
++        if (settings_obj.findSavedWifiPassword(next, pw)) {
++          wifi_scan_obj.joinWiFi(next, pw, true, false);
++        } else {
++          #ifdef HAS_TOUCH
++            char passwordBuf[64] = {0};
++            if (this->textInput(passwordBuf, sizeof(passwordBuf), "Target Password")) {
++              wifi_scan_obj.joinWiFi(next, String(passwordBuf), true);
++            }
++          #endif
++        }
++        this->changeMenu(&wifiGeneralMenu, true);
++      });
++    }
++  #endif
  
 -    // Add the back button
 -    this->addNodes(&selectProbeSSIDsMenu, text09, TFTLIGHTGREY, 0, [this]() {
 -      this->changeMenu(&wifiGeneralMenu, true);
-+      wifiAPMenu.parentMenu = &wifiGeneralMenu;
++  // 1. Join WiFi
++  this->addNodes(&wifiGeneralMenu, "Join WiFi", TFTWHITE, KEYBOARD_ICO, [this](){
  
 -      // TODO: TBD - Should probe_req_ssids have it´s own life and override ap.config and/or ssids -list for EP?
 -      // If so, then we should not add selected ssids to ssids list
++      wifiAPMenu.parentMenu = &wifiGeneralMenu;
++      wifiAPMenu.name = "Join WiFi";
+ 
+-      // Add selected ssid names to ssids list when clicking back button
+-      if (probe_req_ssids->size() > 0) {
 +      // Add the back button
 +      wifiAPMenu.list->clear();
 +        this->addNodes(&wifiAPMenu, text09, TFTLIGHTGREY, 0, [this]() {
 +        this->changeMenu(wifiAPMenu.parentMenu, true);
 +      });
  
--      // Add selected ssid names to ssids list when clicking back button
--      if (probe_req_ssids->size() > 0) {
--
 -        //TODO: TBD - Clear ssids list before adding new ones??
-+      // Populate the menu with buttons
-+      for (int i = 0; i < access_points->size(); i++) {
++      // Populate the menu with buttons sorted by strongest RSSI first
++      std::vector<int> ap_order;
++      ap_order.reserve(access_points->size());
++      for (int idx = 0; idx < access_points->size(); idx++) {
++        ap_order.push_back(idx);
++      }
++      std::sort(ap_order.begin(), ap_order.end(), [](int a, int b) {
++        const AccessPoint& ap_a = access_points->get(a);
++        const AccessPoint& ap_b = access_points->get(b);
++        if (ap_a.rssi != ap_b.rssi) return ap_a.rssi > ap_b.rssi;
++        return ap_a.essid < ap_b.essid;
++      });
+ 
+-        for (int i = 0; i < probe_req_ssids->size(); i++) {
+-          ProbeReqSsid cur_probe_ssid = probe_req_ssids->get(i);
+-          if (cur_probe_ssid.selected) {
+-            bool ssidExists = false;
+-            for (int i = 0; i < ssids->size(); i++) {
+-              if (ssids->get(i).essid == cur_probe_ssid.essid) {
+-                ssidExists = true;
+-                break;
++      for (size_t ord = 0; ord < ap_order.size(); ord++) {
++        const int i = ap_order[ord];
 +        // This is the menu node
 +        const String raw_ssid = access_points->get(i).essid;
 +        String dummy_pw;
 +        const bool is_saved = settings_obj.findSavedWifiPassword(raw_ssid, dummy_pw);
-+        const String label = (is_saved ? "* " : "") + screenName(raw_ssid);
-+        this->addNodes(&wifiAPMenu, label.c_str(), is_saved ? TFTGREEN : TFTCYAN, 255, [this, i](){
++        #ifdef DEMIURG_MARAUDER_OVERRIDE
++          const bool is_home = settings_obj.isHomeWifiSsid(raw_ssid);
++          const bool is_targ = settings_obj.isTargetWifiSsid(raw_ssid);
++          const String pref = is_home ? "[H] " : (is_targ ? "[T] " : (is_saved ? "* " : ""));
++          const uint16_t rcol = is_targ ? TFTRED : ((is_home || is_saved) ? TFTGREEN : TFTCYAN);
++          const String label = pref + screenName(raw_ssid);
++          this->addNodes(&wifiAPMenu, label.c_str(), rcol, 255, [this, i](){
++        #else
++          const String label = (is_saved ? "* " : "") + screenName(raw_ssid);
++          this->addNodes(&wifiAPMenu, label.c_str(), is_saved ? TFTGREEN : TFTCYAN, 255, [this, i](){
++        #endif
 +          // Join WiFi using mini keyboard
 +          #ifdef HAS_MINI_KB
 +            #ifdef MARAUDER_POOM
@@ -32024,44 +32361,11 @@ index 8b9bfe8..a19aacc 100644
 +              }
 +              else {
 +                this->changeMenu(&wifiGeneralMenu, true);
-+              }
-+            }
-+            #ifdef MARAUDER_POOM
-+              else {
-+                this->changeMenu(&wifiAPMenu, true);
-+              }
-+            #endif
-+          #endif
- 
--        for (int i = 0; i < probe_req_ssids->size(); i++) {
--          ProbeReqSsid cur_probe_ssid = probe_req_ssids->get(i);
--          if (cur_probe_ssid.selected) {
--            bool ssidExists = false;
--            for (int i = 0; i < ssids->size(); i++) {
--              if (ssids->get(i).essid == cur_probe_ssid.essid) {
--                ssidExists = true;
--                break;
-+          // Join WiFi using touch screen keyboard (auto-join with saved password first!)
-+          #ifdef HAS_TOUCH
-+            String saved_pw;
-+            const String target_ssid = access_points->get(i).essid;
-+            if (settings_obj.findSavedWifiPassword(target_ssid, saved_pw)) {
-+              if (wifi_scan_obj.joinWiFi(target_ssid, saved_pw, true, false)) {
-+                this->changeMenu(&wifiGeneralMenu, true);
-+                return;
                }
              }
 -            if (!ssidExists) {
 -              wifi_scan_obj.addSSID(cur_probe_ssid.essid);
-+            char passwordBuf[64] = {0};
-+            if (this->textInput(passwordBuf, sizeof(passwordBuf), "Enter Password")) {
-+              wifi_scan_obj.joinWiFi(target_ssid, String(passwordBuf), true);
-+              if (wifi_scan_obj.hasPendingWifiCredential()) {
-+                this->buildSavedWifiMenu(true);
-+                this->changeMenu(&savedWifiMenu, true);
-+                return;
-+              }
-             }
+-            }
 -          }
 -        }
 -      }
@@ -32085,16 +32389,41 @@ index 8b9bfe8..a19aacc 100644
 -          MenuNode new_node = current_menu->list->get(i + 1);
 -          new_node.selected = !current_menu->list->get(i + 1).selected;
 -          current_menu->list->set(i + 1, new_node);
- 
+-
 -          probe_req_ssids->set(i, new_ssid);
 -        },
 -        probe_req_ssids->get(i).selected);
 -    }
 -    this->changeMenu(&selectProbeSSIDsMenu, true);
 -  });
--
++            #ifdef MARAUDER_POOM
++              else {
++                this->changeMenu(&wifiAPMenu, true);
++              }
++            #endif
++          #endif
+ 
 -  clearSSIDsMenu.parentMenu = &wifiGeneralMenu;
--
++          // Join WiFi using touch screen keyboard (auto-join with saved password first!)
++          #ifdef HAS_TOUCH
++            String saved_pw;
++            const String target_ssid = access_points->get(i).essid;
++            if (settings_obj.findSavedWifiPassword(target_ssid, saved_pw)) {
++              if (wifi_scan_obj.joinWiFi(target_ssid, saved_pw, true, false)) {
++                this->changeMenu(&wifiGeneralMenu, true);
++                return;
++              }
++            }
++            char passwordBuf[64] = {0};
++            if (this->textInput(passwordBuf, sizeof(passwordBuf), "Enter Password")) {
++              wifi_scan_obj.joinWiFi(target_ssid, String(passwordBuf), true);
++              if (wifi_scan_obj.hasPendingWifiCredential()) {
++                this->buildSavedWifiMenu(true);
++                this->changeMenu(&savedWifiMenu, true);
++                return;
++              }
++            }
+ 
 -  #ifdef HAS_TOUCH
 -    this->addNodes(&wifiGeneralMenu, text_table1[1], TFTNAVY, KEYBOARD_ICO, [this](){
 -      char ssidBuf[64] = {0};
@@ -32113,10 +32442,12 @@ index 8b9bfe8..a19aacc 100644
 -        }
 -        else
 -          keep_going = false;
--      }
++        });
+       }
 -
 -      this->changeMenu(current_menu);
--    });
++      this->changeMenu(&wifiAPMenu, true);
+     });
 -  #endif
 -  #if (!defined(HAS_TOUCH) && defined(HAS_BUTTONS))
 -    this->addNodes(&wifiGeneralMenu, text_table1[1], TFTNAVY, KEYBOARD_ICO, [this](){
@@ -32124,7 +32455,12 @@ index 8b9bfe8..a19aacc 100644
 -      #ifdef HAS_MINI_KB
 -        this->miniKeyboard(&miniKbMenu);
 -      #endif
--    });
++
++  // 2. Join Saved WiFi
++  this->addNodes(&wifiGeneralMenu, "Join Saved WiFi", TFTWHITE, KEYBOARD_ICO, [this](){
++      wifi_scan_obj.joinSavedWiFi(true);
++      this->changeMenu(&wifiGeneralMenu, true);
+     });
 -  #endif
 -  this->addNodes(&wifiGeneralMenu, text_table1[28], TFTSILVER, CLEAR_ICO, [this]() {
 -    this->changeMenu(&clearSSIDsMenu, true);
@@ -32145,7 +32481,7 @@ index 8b9bfe8..a19aacc 100644
 -        this->addNodes(&htmlMenu, text09, TFTLIGHTGREY, 0, [this]() {
 -        this->changeMenu(htmlMenu.parentMenu, true);
 -      });
--
+ 
 -      // Populate the menu with buttons
 -      for (int i = 0; i < evil_portal_obj.html_files->size(); i++) {
 -        // This is the menu node
@@ -32156,9 +32492,33 @@ index 8b9bfe8..a19aacc 100644
 -          evil_portal_obj.using_serial_html = false;
 -          this->changeMenu(htmlMenu.parentMenu, true);
 -          return;
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++  // 2b. Set Home WiFi (auto-connect on boot)
++  this->addNodes(&wifiGeneralMenu, "Set Home WiFi", TFTGREEN, WIFI, [this](){
++      wifiAPMenu.parentMenu = &wifiGeneralMenu;
++      wifiAPMenu.name = "Set Home WiFi";
++      wifiAPMenu.list->clear();
++      this->addNodes(&wifiAPMenu, text09, TFTLIGHTGREY, 0, [this]() {
++        this->changeMenu(wifiAPMenu.parentMenu, true);
++      });
++      if (settings_obj.getHomeWifiSsid().length() > 0) {
++        this->addNodes(&wifiAPMenu, "[Clear Home]", TFTORANGE, 255, [this]() {
++          settings_obj.setHomeWifiSsid("");
++          this->changeMenu(&wifiGeneralMenu, true);
          });
        }
 -      this->changeMenu(&htmlMenu, true);
++      const uint8_t scnt = settings_obj.getSavedWifiCount();
++      for (uint8_t idx = 0; idx < scnt; ++idx) {
++        String ssid, pw;
++        if (!settings_obj.loadSavedWifiCredential(idx, ssid, pw)) continue;
++        const bool is_h = settings_obj.isHomeWifiSsid(ssid);
++        const String lbl = (is_h ? "[H] " : "") + screenName(ssid);
++        this->addNodes(&wifiAPMenu, lbl.c_str(), is_h ? TFTGREEN : TFTCYAN, 255, [this, ssid]() {
++          settings_obj.setHomeWifiSsid(ssid);
++          this->changeMenu(&wifiGeneralMenu, true);
++        });
++      }
 +      this->changeMenu(&wifiAPMenu, true);
      });
  
@@ -32167,27 +32527,74 @@ index 8b9bfe8..a19aacc 100644
 -      #if !defined(MARAUDER_CARDPUTER) && !defined(MARAUDER_CARDPUTER_ADV)
 -        this->addNodes(&miniKbMenu, "a", TFTCYAN, 0, [this]() {
 -          this->changeMenu(miniKbMenu.parentMenu, true);
--        });
++  // 2c. Set Target WiFi (always top in attack lists)
++  this->addNodes(&wifiGeneralMenu, "Set Target WiFi", TFTRED, ATTACKS, [this](){
++      wifiAPMenu.parentMenu = &wifiGeneralMenu;
++      wifiAPMenu.name = "Set Target WiFi";
++      wifiAPMenu.list->clear();
++      this->addNodes(&wifiAPMenu, text09, TFTLIGHTGREY, 0, [this]() {
++        this->changeMenu(wifiAPMenu.parentMenu, true);
++      });
++      if (settings_obj.getTargetWifiSsid().length() > 0) {
++        this->addNodes(&wifiAPMenu, "[Clear Target]", TFTORANGE, 255, [this]() {
++          settings_obj.setTargetWifiSsid("");
++          this->changeMenu(&wifiGeneralMenu, true);
+         });
 -      #endif
 -    //#endif
 -
 -    htmlMenu.parentMenu = &wifiGeneralMenu;
 -    this->addNodes(&htmlMenu, text09, TFTLIGHTGREY, 0, [this]() {
 -      this->changeMenu(htmlMenu.parentMenu, true);
-+  // 2. Join Saved WiFi
-+  this->addNodes(&wifiGeneralMenu, "Join Saved WiFi", TFTWHITE, KEYBOARD_ICO, [this](){
-+      wifi_scan_obj.joinSavedWiFi(true);
-+      this->changeMenu(&wifiGeneralMenu, true);
++      }
++      std::vector<String> seen;
++      // Saved networks first
++      const uint8_t scnt = settings_obj.getSavedWifiCount();
++      for (uint8_t idx = 0; idx < scnt; ++idx) {
++        String ssid, pw;
++        if (!settings_obj.loadSavedWifiCredential(idx, ssid, pw) || ssid.length() == 0) continue;
++        seen.push_back(ssid);
++        const bool is_t = settings_obj.isTargetWifiSsid(ssid);
++        const String lbl = (is_t ? "[T] " : "* ") + screenName(ssid);
++        this->addNodes(&wifiAPMenu, lbl.c_str(), is_t ? TFTRED : TFTGREEN, 255, [this, ssid]() {
++          settings_obj.setTargetWifiSsid(ssid);
++          this->changeMenu(&wifiGeneralMenu, true);
++        });
++      }
++      // Then scanned APs sorted by RSSI (deduplicated)
++      std::vector<int> ap_ord;
++      for (int k = 0; k < access_points->size(); ++k) ap_ord.push_back(k);
++      std::sort(ap_ord.begin(), ap_ord.end(), [](int a, int b) {
++        return access_points->get(a).rssi > access_points->get(b).rssi;
++      });
++      for (int idx : ap_ord) {
++        const String ssid = access_points->get(idx).essid;
++        if (ssid.length() == 0) continue;
++        bool dup = false;
++        for (const auto& s : seen) { if (s == ssid) { dup = true; break; } }
++        if (dup) continue;
++        seen.push_back(ssid);
++        const bool is_t = settings_obj.isTargetWifiSsid(ssid);
++        const String lbl = (is_t ? "[T] " : "") + screenName(ssid);
++        this->addNodes(&wifiAPMenu, lbl.c_str(), is_t ? TFTRED : TFTCYAN, 255, [this, ssid]() {
++          settings_obj.setTargetWifiSsid(ssid);
++          this->changeMenu(&wifiGeneralMenu, true);
++        });
++      }
++      this->changeMenu(&wifiAPMenu, true);
      });
++  #endif
  
 -    // Select APs on Mini
 -    this->addNodes(&wifiGeneralMenu, "Select APs", TFTNAVY, KEYBOARD_ICO, [this](){
 +  // 3. Select APs
 +  this->addNodes(&wifiGeneralMenu, "Select APs", TFTNAVY, KEYBOARD_ICO, [this](){
        wifiAPMenu.parentMenu = &wifiGeneralMenu;
++      wifiAPMenu.name = "Select APs";
        // Add the back button
        wifiAPMenu.list->clear();
-@@ -3710,15 +4485,15 @@ void MenuFunctions::buildWiFiGeneralMenu()
+         this->addNodes(&wifiAPMenu, text09, TFTLIGHTGREY, 0, [this]() {
+@@ -3710,33 +4807,58 @@ void MenuFunctions::buildWiFiGeneralMenu()
        });
  
        this->addNodes(&wifiAPMenu, "Select ALL", TFTGREEN, 255, [this](){
@@ -32207,13 +32614,44 @@ index 8b9bfe8..a19aacc 100644
          }
  
          this->changeMenu(current_menu, true);
-@@ -3729,14 +4504,15 @@ void MenuFunctions::buildWiFiGeneralMenu()
-       for (int i = 0; i < access_points->size(); i++) {
-         // This is the menu node
-         const String label = screenName(access_points->get(i).essid);
+ 
+       });
+ 
+-      // Populate the menu with buttons
+-      for (int i = 0; i < access_points->size(); i++) {
+-        // This is the menu node
+-        const String label = screenName(access_points->get(i).essid);
 -        this->addNodes(&wifiAPMenu, label.c_str(), TFTCYAN, 255, [this, i](){
-+        const int node_idx = wifiAPMenu.list->size();
-+        this->addNodes(&wifiAPMenu, label.c_str(), TFTCYAN, 255, [this, i, node_idx](){
++      // Populate the menu with buttons (Target first, then strongest RSSI)
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++        std::vector<int> sel_ord;
++        sel_ord.reserve(access_points->size());
++        for (int k = 0; k < access_points->size(); k++) sel_ord.push_back(k);
++        std::sort(sel_ord.begin(), sel_ord.end(), [](int a, int b) {
++          const AccessPoint ap_a = access_points->get(a);
++          const AccessPoint ap_b = access_points->get(b);
++          const bool ta = settings_obj.isTargetWifiSsid(ap_a.essid);
++          const bool tb = settings_obj.isTargetWifiSsid(ap_b.essid);
++          if (ta != tb) return ta;
++          if (ap_a.rssi != ap_b.rssi) return ap_a.rssi > ap_b.rssi;
++          return ap_a.essid < ap_b.essid;
++        });
++        for (size_t ord = 0; ord < sel_ord.size(); ord++) {
++          const int i = sel_ord[ord];
++          const String raw = access_points->get(i).essid;
++          const bool is_t = settings_obj.isTargetWifiSsid(raw);
++          const bool is_h = settings_obj.isHomeWifiSsid(raw);
++          const String label = (is_t ? "[TARGET] " : (is_h ? "[HOME] " : "")) + screenName(raw);
++          const uint16_t col = is_t ? TFTRED : (is_h ? TFTGREEN : TFTCYAN);
++          const int node_idx = wifiAPMenu.list->size();
++          this->addNodes(&wifiAPMenu, label.c_str(), col, 255, [this, i, node_idx](){
++      #else
++        for (int i = 0; i < access_points->size(); i++) {
++          // This is the menu node
++          const String label = screenName(access_points->get(i).essid);
++          const int node_idx = wifiAPMenu.list->size();
++          this->addNodes(&wifiAPMenu, label.c_str(), TFTCYAN, 255, [this, i, node_idx](){
++      #endif
          AccessPoint new_ap = access_points->get(i);
          new_ap.selected = !access_points->get(i).selected;
  
@@ -32227,7 +32665,7 @@ index 8b9bfe8..a19aacc 100644
  
          access_points->set(i, new_ap);
          }, access_points->get(i).selected);
-@@ -3744,7 +4520,8 @@ void MenuFunctions::buildWiFiGeneralMenu()
+@@ -3744,8 +4866,10 @@ void MenuFunctions::buildWiFiGeneralMenu()
        this->changeMenu(&wifiAPMenu, true);
      });
  
@@ -32235,9 +32673,54 @@ index 8b9bfe8..a19aacc 100644
 +  // 4. View AP Info
 +  this->addNodes(&wifiGeneralMenu, "View AP Info", TFTCYAN, KEYBOARD_ICO, [this](){
        wifiAPMenu.parentMenu = &wifiGeneralMenu;
++      wifiAPMenu.name = "View AP Info";
  
        // Add the back button
-@@ -3765,24 +4542,8 @@ void MenuFunctions::buildWiFiGeneralMenu()
+       wifiAPMenu.list->clear();
+@@ -3753,37 +4877,45 @@ void MenuFunctions::buildWiFiGeneralMenu()
+         this->changeMenu(wifiAPMenu.parentMenu, true);
+       });
+ 
+-      // Populate the menu with buttons
+-      for (int i = 0; i < access_points->size(); i++) {
+-        // This is the menu node
+-        const String label = screenName(access_points->get(i).essid);
+-        this->addNodes(&wifiAPMenu, label.c_str(), TFTCYAN, 255, [this, i](){
+-          this->changeMenu(&apInfoMenu, true);
+-          wifi_scan_obj.RunAPInfo(i);
++      // Populate the menu with buttons (Target first, then RSSI)
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++        std::vector<int> info_ord;
++        info_ord.reserve(access_points->size());
++        for (int k = 0; k < access_points->size(); k++) info_ord.push_back(k);
++        std::sort(info_ord.begin(), info_ord.end(), [](int a, int b) {
++          const AccessPoint ap_a = access_points->get(a);
++          const AccessPoint ap_b = access_points->get(b);
++          const bool ta = settings_obj.isTargetWifiSsid(ap_a.essid);
++          const bool tb = settings_obj.isTargetWifiSsid(ap_b.essid);
++          if (ta != tb) return ta;
++          return ap_a.rssi > ap_b.rssi;
+         });
+-      }
++        for (int i : info_ord) {
++          const String raw = access_points->get(i).essid;
++          const bool is_t = settings_obj.isTargetWifiSsid(raw);
++          const bool is_h = settings_obj.isHomeWifiSsid(raw);
++          const String label = (is_t ? "[TARGET] " : (is_h ? "[HOME] " : "")) + screenName(raw);
++          this->addNodes(&wifiAPMenu, label.c_str(), is_t ? TFTRED : (is_h ? TFTGREEN : TFTCYAN), 255, [this, i](){
++            this->changeMenu(&apInfoMenu, true);
++            wifi_scan_obj.RunAPInfo(i);
++          });
++        }
++      #else
++        for (int i = 0; i < access_points->size(); i++) {
++          const String label = screenName(access_points->get(i).essid);
++          this->addNodes(&wifiAPMenu, label.c_str(), TFTCYAN, 255, [this, i](){
++            this->changeMenu(&apInfoMenu, true);
++            wifi_scan_obj.RunAPInfo(i);
++          });
++        }
++      #endif
        this->changeMenu(&wifiAPMenu, true);
      });
  
@@ -32262,9 +32745,11 @@ index 8b9bfe8..a19aacc 100644
 +  // 5. Select Stations
 +  this->addNodes(&wifiGeneralMenu, "Select Stations", TFTCYAN, KEYBOARD_ICO, [this](){
        wifiAPMenu.parentMenu = &wifiGeneralMenu;
++      wifiAPMenu.name = "Select Stations";
  
        wifiAPMenu.list->clear();
-@@ -3808,15 +4569,15 @@ void MenuFunctions::buildWiFiGeneralMenu()
+         this->addNodes(&wifiAPMenu, text09, TFTLIGHTGREY, 0, [this]() {
+@@ -3808,15 +4940,15 @@ void MenuFunctions::buildWiFiGeneralMenu()
            });
  
            this->addNodes(&wifiStationMenu, "Select ALL", TFTGREEN, 255, [this, i](){
@@ -32284,7 +32769,7 @@ index 8b9bfe8..a19aacc 100644
  
                wifi_scan_obj.setStationSelected(cur_ap_sta_inx, selected);
              }
-@@ -3829,14 +4590,25 @@ void MenuFunctions::buildWiFiGeneralMenu()
+@@ -3829,14 +4961,25 @@ void MenuFunctions::buildWiFiGeneralMenu()
            for (int x = 0; x < access_points->get(i).stations->size(); x++) {
              int cur_ap_sta = access_points->get(i).stations->get(x);
  
@@ -32315,7 +32800,7 @@ index 8b9bfe8..a19aacc 100644
  
              wifi_scan_obj.setStationSelected(cur_ap_sta, selected);
              }, stations->get(cur_ap_sta).selected);
-@@ -3850,99 +4622,130 @@ void MenuFunctions::buildWiFiGeneralMenu()
+@@ -3850,99 +4993,130 @@ void MenuFunctions::buildWiFiGeneralMenu()
        this->changeMenu(&wifiAPMenu, true);
      });
  
@@ -32525,7 +33010,7 @@ index 8b9bfe8..a19aacc 100644
        ssidsMenu.parentMenu = &wifiGeneralMenu;
  
        // Add the back button
-@@ -3984,21 +4787,72 @@ void MenuFunctions::buildWiFiGeneralMenu()
+@@ -3984,21 +5158,72 @@ void MenuFunctions::buildWiFiGeneralMenu()
        this->changeMenu(&ssidsMenu, true);
      });
  
@@ -32602,7 +33087,7 @@ index 8b9bfe8..a19aacc 100644
    this->addNodes(&wifiGeneralMenu, "Shutdown WiFi", TFTRED, 0, [this]() {
      WiFi.softAPdisconnect(true); // Also shut down the SoftAP if it is running
  	WiFi.disconnect(true);
-@@ -4443,6 +5297,11 @@ void MenuFunctions::buildBluetoothAttackMenu()
+@@ -4443,6 +5668,11 @@ void MenuFunctions::buildBluetoothAttackMenu()
    this->addNodes(&bluetoothAttackMenu, text09, TFTLIGHTGREY, 0, [this]() {
      this->changeMenu(bluetoothAttackMenu.parentMenu, true);
    });
@@ -32614,7 +33099,7 @@ index 8b9bfe8..a19aacc 100644
    this->addNodes(&bluetoothAttackMenu, "Sour Apple", TFTGREEN, DEAUTH_SNIFF, [this]() {
      display_obj.clearScreen();
      this->drawStatusBar();
-@@ -4453,11 +5312,6 @@ void MenuFunctions::buildBluetoothAttackMenu()
+@@ -4453,11 +5683,6 @@ void MenuFunctions::buildBluetoothAttackMenu()
      this->drawStatusBar();
      wifi_scan_obj.StartScan(BT_ATTACK_APPLE_JUICE, TFT_YELLOW);
    });
@@ -32626,7 +33111,7 @@ index 8b9bfe8..a19aacc 100644
    this->addNodes(&bluetoothAttackMenu, "Samsung BLE Spam", TFTRED, GENERAL_APPS, [this]() {
      display_obj.clearScreen();
      this->drawStatusBar();
-@@ -4468,44 +5322,47 @@ void MenuFunctions::buildBluetoothAttackMenu()
+@@ -4468,44 +5693,47 @@ void MenuFunctions::buildBluetoothAttackMenu()
      this->drawStatusBar();
      wifi_scan_obj.StartScan(BT_ATTACK_GOOGLE_SPAM, TFT_PURPLE);
    });
@@ -32668,6 +33153,11 @@ index 8b9bfe8..a19aacc 100644
 -          menu_limit = airtags->size();
 -        else
 -          menu_limit = BUTTON_ARRAY_LEN;
+-
+-        // Create the menu nodes for all of the list items
+-        for (int i = 0; i < menu_limit; i++) {
+-          const String label = screenMac(airtags->get(i).mac);
+-          this->addNodes(&wifiAPMenu, label.c_str(), TFTWHITE, BLUETOOTH, [this, i](){
 +        /*this->addNodes(&wifiAPMenu, "Live", TFTMAGENTA, 0, [this]() {
 +          display_obj.clearScreen();
 +          this->drawStatusBar();
@@ -32675,11 +33165,9 @@ index 8b9bfe8..a19aacc 100644
 +        });*/
 +
 +        int menu_limit = airtags->size();
- 
-         // Create the menu nodes for all of the list items
-         for (int i = 0; i < menu_limit; i++) {
--          const String label = screenMac(airtags->get(i).mac);
--          this->addNodes(&wifiAPMenu, label.c_str(), TFTWHITE, BLUETOOTH, [this, i](){
++
++        // Create the menu nodes for all of the list items
++        for (int i = 0; i < menu_limit; i++) {
 +          uint8_t node_color = rssiToMenuColor(airtags->get(i).rssi);
 +          String node_name = String(airtags->get(i).rssi) + " " + screenMac(airtags->get(i).mac);
 +          this->addNodes(&wifiAPMenu, node_name.c_str(), node_color, BLUETOOTH, [this, i](){
@@ -32689,7 +33177,7 @@ index 8b9bfe8..a19aacc 100644
  
              airtags->set(i, new_at);
  
-@@ -4521,39 +5378,38 @@ void MenuFunctions::buildBluetoothAttackMenu()
+@@ -4521,39 +5749,38 @@ void MenuFunctions::buildBluetoothAttackMenu()
              // Start the spoof
              display_obj.clearScreen();
              this->drawStatusBar();
@@ -32744,7 +33232,7 @@ index 8b9bfe8..a19aacc 100644
  
              airtags->set(i, new_at);
  
-@@ -4569,14 +5425,12 @@ void MenuFunctions::buildBluetoothAttackMenu()
+@@ -4569,14 +5796,12 @@ void MenuFunctions::buildBluetoothAttackMenu()
              // Start the spoof
              display_obj.clearScreen();
              this->drawStatusBar();
@@ -32761,7 +33249,7 @@ index 8b9bfe8..a19aacc 100644
  
        wifiAPMenu.parentMenu = &bluetoothAttackMenu;
        this->addNodes(&wifiAPMenu, text09, TFTLIGHTGREY, 0, [this]() {
-@@ -5006,30 +5860,60 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5006,30 +6231,60 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
  
    switch (menu->buildKind) {
      case MenuBuildKind::MAIN:
@@ -32777,18 +33265,18 @@ index 8b9bfe8..a19aacc 100644
 +      #ifdef DEMIURG_MARAUDER_OVERRIDE
 +        this->addNodes(menu, text_table1[7], TFTCYAN, WIFI, [this]() {
 +          this->changeMenu(&wifiMenu, true);
-+        });
-+        this->addNodes(menu, "Recon", TFTMAGENTA, GENERAL_APPS, [this]() {
-+          this->changeMenu(&reconMenu, true);
-+        });
-+        this->addNodes(menu, "Sub-GHz", TFTYELLOW, SUBGHZ_MENU, [this]() {
-+          this->changeMenu(&subghzMenu, true);
          });
 -      #endif
 -      #ifdef HAS_GPS
 -        if (gps_obj.getGpsModuleStatus()) {
 -          this->addNodes(menu, text1_66, TFTRED, GPS_MENU, [this]() {
 -            this->changeMenu(&gpsMenu, true);
++        this->addNodes(menu, "Recon", TFTMAGENTA, GENERAL_APPS, [this]() {
++          this->changeMenu(&reconMenu, true);
++        });
++        this->addNodes(menu, "Sub-GHz", TFTYELLOW, SUBGHZ_MENU, [this]() {
++          this->changeMenu(&subghzMenu, true);
++        });
 +        #ifdef HAS_BT
 +          this->addNodes(menu, text_table1[19], TFTSKYBLUE, BLUETOOTH, [this]() {
 +            this->changeMenu(&bluetoothMenu, true);
@@ -32843,7 +33331,7 @@ index 8b9bfe8..a19aacc 100644
        break;
  
      case MenuBuildKind::RECON:
-@@ -5057,30 +5941,36 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5057,30 +6312,36 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
        this->addNodes(menu, text_table1[31], TFTYELLOW, SNIFFERS, [this]() {
          this->changeMenu(&wifiSnifferMenu, true);
        });
@@ -32887,7 +33375,7 @@ index 8b9bfe8..a19aacc 100644
        });
        this->addNodes(menu, "Port Scan All", TFTMAGENTA, BEACON_LIST, [this]() {
          wifiIPMenu.list->clear();
-@@ -5088,7 +5978,18 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5088,7 +6349,18 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
            this->changeMenu(wifiIPMenu.parentMenu, true);
          });
          for (int i = 0; i < ipList->size(); i++) {
@@ -32907,7 +33395,7 @@ index 8b9bfe8..a19aacc 100644
              Serial.println("Selected: " + ipList->get(i).toString());
              wifi_scan_obj.current_scan_ip = ipList->get(i);
              display_obj.clearScreen();
-@@ -5098,40 +5999,40 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5098,40 +6370,40 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
          }
          this->changeMenu(&wifiIPMenu, true);
        });
@@ -32962,7 +33450,7 @@ index 8b9bfe8..a19aacc 100644
        });
        break;
  
-@@ -5139,86 +6040,112 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5139,86 +6411,112 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
        this->addNodes(menu, text09, TFTLIGHTGREY, 0, [this]() {
          this->changeMenu(wifiSnifferMenu.parentMenu, true);
        });
@@ -33123,7 +33611,7 @@ index 8b9bfe8..a19aacc 100644
        });
        this->addNodes(menu, text_table1[47], TFTRED, PWNAGOTCHI, [this]() {
          display_obj.clearScreen();
-@@ -5235,85 +6162,54 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5235,84 +6533,53 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
          this->drawStatusBar();
          wifi_scan_obj.StartScan(WIFI_SCAN_MULTISSID, TFT_ORANGE);
        });
@@ -33231,18 +33719,23 @@ index 8b9bfe8..a19aacc 100644
 -      this->addNodes(menu, text_table1[53], TFTRED, PROBE_SNIFF, [this]() {
 -        beginAttackPlan(text_table1[53], WIFI_ATTACK_AUTH, TFT_RED,
 -                        AttackTargetKind::ACCESS_POINTS);
--      });
 +      this->addNodes(menu, text_table1[54], TFTRED, DEAUTH_SNIFF, [this]() {
 +        beginAttackPlan("Deauth", WIFI_ATTACK_DEAUTH, TFT_RED,
 +                        AttackTargetKind::DEAUTH_SCOPE);
-+      });
+       });
        this->addNodes(menu, "Evil Portal", TFTORANGE, BEACON_SNIFF, [this]() {
          attack_plan_name = "Evil Portal";
-         attack_plan_scope = "";
-@@ -5362,14 +6258,6 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
-         }
-         this->changeMenu(&evilPortalMenu, true);
-       });
+@@ -5355,20 +6622,12 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+             if (evil_portal_obj.setAP(ssids->get(i).essid)) {
+               attack_plan_scope = ssids->get(i).essid;
+               buildAttackReviewMenu();
+-            }
+-            else
+-              this->changeMenu(&evilPortalMenu, true);
+-          });
+-        }
+-        this->changeMenu(&evilPortalMenu, true);
+-      });
 -      this->addNodes(menu, text_table1[54], TFTRED, DEAUTH_SNIFF, [this]() {
 -        beginAttackPlan("Deauth", WIFI_ATTACK_DEAUTH, TFT_RED,
 -                        AttackTargetKind::DEAUTH_SCOPE);
@@ -33250,11 +33743,16 @@ index 8b9bfe8..a19aacc 100644
 -      this->addNodes(menu, text_table1[57], TFTMAGENTA, BEACON_LIST, [this]() {
 -        beginAttackPlan(text_table1[57], WIFI_ATTACK_AP_SPAM, TFT_MAGENTA,
 -                        AttackTargetKind::ACCESS_POINTS);
--      });
++            }
++            else
++              this->changeMenu(&evilPortalMenu, true);
++          });
++        }
++        this->changeMenu(&evilPortalMenu, true);
+       });
        this->addNodes(menu, "Karma", TFTORANGE, KEYBOARD_ICO, [this]() {
          attack_plan_name = "Karma";
-         attack_plan_scope = "";
-@@ -5396,6 +6284,30 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5396,6 +6655,30 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
          }
          this->changeMenu(&selectProbeSSIDsMenu, true);
        });
@@ -33285,7 +33783,7 @@ index 8b9bfe8..a19aacc 100644
        this->addNodes(menu, "Bad Msg", TFTRED, DEAUTH_SNIFF, [this]() {
          beginAttackPlan("Bad Msg", WIFI_ATTACK_BAD_MSG_TARGETED, TFT_RED,
                          AttackTargetKind::STATION_SCOPE);
-@@ -5404,14 +6316,14 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5404,14 +6687,14 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
          beginAttackPlan("Assoc Sleep", WIFI_ATTACK_SLEEP_TARGETED, TFT_MAGENTA,
                          AttackTargetKind::STATION_SCOPE);
        });
@@ -33304,7 +33802,7 @@ index 8b9bfe8..a19aacc 100644
        this->addNodes(menu, "Quiet Time", TFTRED, BEACON_LIST, [this]() {
          beginAttackPlan("Quiet Time", WIFI_ATTACK_QUIET, TFT_GREEN,
                          AttackTargetKind::ACCESS_POINTS);
-@@ -5444,15 +6356,44 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5444,15 +6727,44 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
            this->drawStatusBar();
            wifi_scan_obj.StartScan(BT_SCAN_ALL, TFT_GREEN);
          });
@@ -33351,7 +33849,7 @@ index 8b9bfe8..a19aacc 100644
          });
          this->addNodes(menu, "iBeacon Sniff", TFTCYAN, BLUETOOTH_SNIFF, [this]() {
            display_obj.clearScreen();
-@@ -5502,35 +6443,6 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5502,35 +6814,6 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
            }
            this->changeMenu(&iBeaconMenu, true);
          });
@@ -33387,7 +33885,7 @@ index 8b9bfe8..a19aacc 100644
          break;
      #endif
  
-@@ -5547,29 +6459,31 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5547,29 +6830,31 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
        #ifdef HAS_SD
          if (sd_obj.supported) {
            sdDeleteMenu.parentMenu = &deviceMenu;
@@ -33433,7 +33931,7 @@ index 8b9bfe8..a19aacc 100644
          });
        #endif
        this->addNodes(menu, text_table1[17], TFTWHITE, DEVICE_INFO, [this]() {
-@@ -5580,20 +6494,41 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5580,20 +6865,41 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
        this->addNodes(menu, text08, TFTBLUE, SETTINGS, [this]() {
          this->changeMenu(&settingsMenu, true);
        });
@@ -33483,7 +33981,7 @@ index 8b9bfe8..a19aacc 100644
            });
          }
        #endif
-@@ -5604,25 +6539,144 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
+@@ -5604,25 +6910,144 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
          this->addNodes(menu, text09, TFTLIGHTGREY, 0, [this]() {
            this->changeMenu(gpsMenu.parentMenu, true);
          });
@@ -33644,7 +34142,7 @@ index 8b9bfe8..a19aacc 100644
          });
          break;
      #endif
-@@ -5644,6 +6698,12 @@ void MenuFunctions::releaseLazyMenu(Menu* menu)
+@@ -5644,6 +7069,12 @@ void MenuFunctions::releaseLazyMenu(Menu* menu)
  
  void MenuFunctions::addNodes(Menu * menu, const char* name, uint8_t color, int place, std::function<void()> callable, bool selected)
  {
@@ -33657,7 +34155,7 @@ index 8b9bfe8..a19aacc 100644
    //Serial.println("Building node: " + name);
    menu->list->add(MenuNode{String(name), false, color, place, selected, callable});
  }
-@@ -5715,6 +6775,19 @@ float MenuFunctions::graphScaleCheckSmall(const uint8_t array[CHAN_PER_PAGE]) {
+@@ -5715,6 +7146,19 @@ float MenuFunctions::graphScaleCheckSmall(const uint8_t array[CHAN_PER_PAGE]) {
  }
  
  void MenuFunctions::drawMaxLine(int16_t value, uint16_t color) {
@@ -33677,7 +34175,7 @@ index 8b9bfe8..a19aacc 100644
    display_obj.tft.drawLine(0, TFT_HEIGHT - (value * this->_graph_scale), TFT_WIDTH, TFT_HEIGHT - (value * this->_graph_scale), color);
    display_obj.tft.setCursor(0, TFT_HEIGHT - (value * this->_graph_scale));
    display_obj.tft.setTextColor(color, TFT_BLACK);
-@@ -5723,6 +6796,18 @@ void MenuFunctions::drawMaxLine(int16_t value, uint16_t color) {
+@@ -5723,6 +7167,18 @@ void MenuFunctions::drawMaxLine(int16_t value, uint16_t color) {
  }
  
  void MenuFunctions::drawMaxLine(uint8_t value, uint16_t color) {
@@ -33696,7 +34194,7 @@ index 8b9bfe8..a19aacc 100644
    //display_obj.tft.drawLine(0, TFT_HEIGHT - (value * this->_graph_scale), TFT_WIDTH, TFT_HEIGHT - (value * this->_graph_scale), color);
    display_obj.tft.setCursor(0, TFT_HEIGHT - (value * this->_graph_scale));
    display_obj.tft.setTextColor(color, TFT_BLACK);
-@@ -5731,6 +6816,47 @@ void MenuFunctions::drawMaxLine(uint8_t value, uint16_t color) {
+@@ -5731,6 +7187,47 @@ void MenuFunctions::drawMaxLine(uint8_t value, uint16_t color) {
  }
  
  void MenuFunctions::drawGraphSmall(uint8_t *values) {
@@ -33744,7 +34242,7 @@ index 8b9bfe8..a19aacc 100644
    uint8_t maxValue = 0;
    //(i + (CHAN_PER_PAGE * (this->activity_page - 1)))
  
-@@ -5777,6 +6903,40 @@ void MenuFunctions::drawGraphSmall(uint8_t *values) {
+@@ -5777,6 +7274,40 @@ void MenuFunctions::drawGraphSmall(uint8_t *values) {
  }
  
  void MenuFunctions::drawGraph(int16_t *values) {
@@ -33785,7 +34283,7 @@ index 8b9bfe8..a19aacc 100644
    #if !defined(MARAUDER_CARDPUTER) && !defined(MARAUDER_CARDPUTER_ADV)
      int width = TFT_WIDTH;
    #else
-@@ -5823,6 +6983,34 @@ void MenuFunctions::drawGraph(int16_t *values) {
+@@ -5823,6 +7354,34 @@ void MenuFunctions::drawGraph(int16_t *values) {
  }
  
  void MenuFunctions::renderGraphUI(uint8_t scan_mode) {
@@ -33820,7 +34318,7 @@ index 8b9bfe8..a19aacc 100644
    display_obj.tft.setTextColor(TFT_WHITE, TFT_BLACK);
    #ifdef MARAUDER_POOM
      display_obj.tft.fillRect(0, STATUS_BAR_WIDTH, SCREEN_WIDTH,
-@@ -5903,15 +7091,55 @@ void MenuFunctions::changeMenu(Menu* menu, bool simple_change) {
+@@ -5903,15 +7462,55 @@ void MenuFunctions::changeMenu(Menu* menu, bool simple_change) {
        previous_menu->buildKind != MenuBuildKind::EAGER)
      lazy_menu_release_pending = previous_menu;
  
@@ -33865,8 +34363,7 @@ index 8b9bfe8..a19aacc 100644
 +    marquee_max_offset = 0;
 +
 +    buildButtons(menu, start_idx);
- 
--  buildButtons(menu);
++
 +    displayCurrentMenu(start_idx);
 +  #else
 +    current_menu->selected = 0;
@@ -33874,7 +34371,8 @@ index 8b9bfe8..a19aacc 100644
 +    marquee_selected = 0xFFFF;
 +    marquee_rendered_offset = 0;
 +    marquee_max_offset = 0;
-+
+ 
+-  buildButtons(menu);
 +    buildButtons(menu);
  
 -  displayCurrentMenu();
@@ -33883,7 +34381,7 @@ index 8b9bfe8..a19aacc 100644
  
    #ifdef HAS_SD
      if (leaving_sd_browser)
-@@ -5962,6 +7190,9 @@ void MenuFunctions::buildButtons(Menu *menu, int starting_index, const char* but
+@@ -5962,6 +7561,9 @@ void MenuFunctions::buildButtons(Menu *menu, int starting_index, const char* but
  
      #if defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
        display_obj.key[i].setLabelDatum(BUTTON_PADDING - (KEY_W / 2), 4, ML_DATUM);
@@ -33893,7 +34391,7 @@ index 8b9bfe8..a19aacc 100644
      #else
        display_obj.key[i].setLabelDatum(BUTTON_PADDING - (KEY_W / 2), 2, ML_DATUM);
      #endif
-@@ -6019,34 +7250,51 @@ void MenuFunctions::displayCurrentMenu(int start_index)
+@@ -6019,34 +7621,87 @@ void MenuFunctions::displayCurrentMenu(int start_index)
          if (is_setting_node && current_menu->selected == i) {
            uint16_t setting_color = current_menu->list->get(i).selected ? TFT_GREEN : TFT_RED;
            display_obj.key[i - start_index].initButton(&display_obj.tft, KEY_X, KEY_Y + (i - start_index) * (KEY_H + KEY_SPACING_Y), KEY_W, KEY_H, TFT_BLACK, TFT_LIGHTGREY, setting_color, (char*)"", KEY_TEXTSIZE);
@@ -33928,6 +34426,24 @@ index 8b9bfe8..a19aacc 100644
 +          if ((current_menu->list->get(i).name != text09) && (current_menu->list->get(i).icon != 255)) {
 +            #ifdef DEMIURG_MARAUDER_OVERRIDE
 +              drawDemiurgIcon(KEY_Y + (i - start_index) * (KEY_H + KEY_SPACING_Y), current_menu->list->get(i).icon, TFT_BLACK, color);
++              if (current_menu == &mainMenu && current_menu->list->get(i).icon == WIFI && WiFi.status() == WL_CONNECTED) {
++                String ssid = WiFi.SSID();
++                if (ssid.length() == 0) ssid = wifi_scan_obj.connected_network;
++                if (ssid.length() > 0) {
++                  const int16_t row_cy = KEY_Y + (i - start_index) * (KEY_H + KEY_SPACING_Y);
++                  auto& t = display_obj.tft;
++                  t.setFreeFont(NULL);
++                  t.setTextSize(1);
++                  t.setTextWrap(false);
++                  t.setTextColor(TFT_BLACK, color);
++                  if (ssid.length() <= 24) {
++                    t.drawRightString(ssid, SCREEN_WIDTH - 8, row_cy - 3, 1);
++                  } else {
++                    t.setCursor(88, row_cy - 3);
++                    t.print(ssid.substring(0, 24));
++                  }
++                }
++              }
 +            #else
 +              display_obj.tft.drawXBitmap(0,
 +                                          KEY_Y + (i - start_index) * (KEY_H + KEY_SPACING_Y) - (ICON_H / 2),
@@ -33951,6 +34467,24 @@ index 8b9bfe8..a19aacc 100644
 +          if ((current_menu->list->get(i).name != text09) && (current_menu->list->get(i).icon != 255)) {
 +            #ifdef DEMIURG_MARAUDER_OVERRIDE
 +              drawDemiurgIcon(KEY_Y + (i - start_index) * (KEY_H + KEY_SPACING_Y), current_menu->list->get(i).icon, is_setting_node ? TFT_LIGHTGREY : color, TFT_BLACK);
++              if (current_menu == &mainMenu && current_menu->list->get(i).icon == WIFI && WiFi.status() == WL_CONNECTED) {
++                String ssid = WiFi.SSID();
++                if (ssid.length() == 0) ssid = wifi_scan_obj.connected_network;
++                if (ssid.length() > 0) {
++                  const int16_t row_cy = KEY_Y + (i - start_index) * (KEY_H + KEY_SPACING_Y);
++                  auto& t = display_obj.tft;
++                  t.setFreeFont(NULL);
++                  t.setTextSize(1);
++                  t.setTextWrap(false);
++                  t.setTextColor(TFT_GREEN, TFT_BLACK);
++                  if (ssid.length() <= 24) {
++                    t.drawRightString(ssid, SCREEN_WIDTH - 8, row_cy - 3, 1);
++                  } else {
++                    t.setCursor(88, row_cy - 3);
++                    t.print(ssid.substring(0, 24));
++                  }
++                }
++              }
 +            #else
 +              display_obj.tft.drawXBitmap(0,
 +                                          KEY_Y + (i - start_index) * (KEY_H + KEY_SPACING_Y) - (ICON_H / 2),
@@ -33964,7 +34498,7 @@ index 8b9bfe8..a19aacc 100644
          }
  
        #endif
-@@ -6089,9 +7337,11 @@ void MenuFunctions::displayCurrentMenu(int start_index)
+@@ -6089,9 +7744,11 @@ void MenuFunctions::displayCurrentMenu(int start_index)
      #endif
  
      display_obj.tft.fillScreen(TFT_BLACK);
@@ -33977,7 +34511,7 @@ index 8b9bfe8..a19aacc 100644
      display_obj.tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
      display_obj.tft.drawCentreString("TAP TOP = BRIGHTER", TFT_WIDTH/2, 10, 1);
      display_obj.tft.drawCentreString("TAP BOTTOM = DIMMER", TFT_WIDTH/2, TFT_HEIGHT - 20, 1);
-@@ -6104,10 +7354,10 @@ void MenuFunctions::displayCurrentMenu(int start_index)
+@@ -6104,10 +7761,10 @@ void MenuFunctions::displayCurrentMenu(int start_index)
        uint16_t fillW = (barW - 4) * (level + 1) / numLevels;
        display_obj.tft.fillRect(barX + 2, barY + 2, barW - 4, barH - 4, TFT_BLACK);
        display_obj.tft.fillRect(barX + 2, barY + 2, fillW, barH - 4, TFT_CYAN);
@@ -35012,7 +35546,7 @@ index a532302..ef92772 100644
  
      void listDir(String str_dir);
 diff --git a/esp32_marauder/WiFiScan.cpp b/esp32_marauder/WiFiScan.cpp
-index c79255d..519c3e7 100644
+index c79255d..04a0d03 100644
 --- a/esp32_marauder/WiFiScan.cpp
 +++ b/esp32_marauder/WiFiScan.cpp
 @@ -15,6 +15,14 @@
@@ -35365,7 +35899,7 @@ index c79255d..519c3e7 100644
    #if defined(HAS_CSI_MOTION)
      if (scan_mode == WIFI_SCAN_OFF &&
          currentScanMode == WIFI_SCAN_CSI_MOTION) {
-@@ -2799,11 +2952,25 @@ void WiFiScan::StartScan(uint8_t scan_mode, uint16_t color) {
+@@ -2799,11 +2952,37 @@ void WiFiScan::StartScan(uint8_t scan_mode, uint16_t color) {
      #ifdef HAS_ACT_LED
        digitalWrite(ACT_LED_PIN, LOW);
      #endif
@@ -35388,10 +35922,22 @@ index c79255d..519c3e7 100644
 +        demiurg_session_obj.beginForScanMode(scan_mode);
 +      }
 +    #endif
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      // Always start passive sniffers/scans from 2.4G ch 1 instead of resuming
++      // mid-way through empty 5G DFS channels (prevents 15-20s of apparent silence).
++      if (isDemiurgChannelSniffer(scan_mode)) {
++        #ifdef HAS_DUAL_BAND
++          this->dual_band_channel_index = 0;
++          this->set_channel = this->dual_band_channels[0];
++        #else
++          this->set_channel = 1;
++        #endif
++      }
++    #endif
    }
  
    if (scan_mode == WIFI_SCAN_PROBE)
-@@ -3064,12 +3231,17 @@ void WiFiScan::startWiFiAttacks(uint8_t scan_mode, uint16_t color, const char* t
+@@ -3064,12 +3243,17 @@ void WiFiScan::startWiFiAttacks(uint8_t scan_mode, uint16_t color, const char* t
    // Common wifi attack configurations
    #ifdef HAS_SCREEN
      this->setupScanDisplayArea(TFT_BLACK, color);
@@ -35414,8 +35960,16 @@ index c79255d..519c3e7 100644
      #endif
      display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
    #endif
-@@ -3140,17 +3312,46 @@ void WiFiScan::startWiFiAttacks(uint8_t scan_mode, uint16_t color, const char* t
+@@ -3138,19 +3322,40 @@ void WiFiScan::startWiFiAttacks(uint8_t scan_mode, uint16_t color, const char* t
+ }
+ 
  bool WiFiScan::shutdownWiFi() {
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    // Always detach promiscuous callback unconditionally so a sniffer can never
++    // keep firing during menu/SPI redraws even if wifi_connected was true.
++    esp_wifi_set_promiscuous_rx_cb(NULL);
++    esp_wifi_set_promiscuous(false);
++  #endif
    if (this->wifi_initialized) {
      if (!this->wifi_connected) {
 -      esp_wifi_set_promiscuous(false);
@@ -35429,25 +35983,11 @@ index c79255d..519c3e7 100644
 +        if ((WiFi.getMode() & WIFI_MODE_STA) != 0) {
 +          WiFi.disconnect(false, false, 500);
 +        }
-+        // If a raw sniffer set ESP-IDF mode to WIFI_MODE_NULL while Arduino
-+        // WiFiGenericClass still had _esp_wifi_started == true, WiFi.mode(WIFI_OFF)
-+        // would early-return without clearing _esp_wifi_started or calling
-+        // STA.onDisable(). Briefly restoring STA mode forces full teardown.
-+        wifi_mode_t raw_mode = WIFI_MODE_NULL;
-+        if (esp_wifi_get_mode(&raw_mode) == ESP_OK && raw_mode == WIFI_MODE_NULL) {
-+          esp_wifi_set_mode(WIFI_MODE_STA);
-+        }
++        // Keep Arduino WiFiGenericClass 100% synchronized with ESP-IDF:
++        // WiFi.mode(WIFI_OFF) cleanly stops the radio, destroys netifs, and
++        // calls esp_wifi_deinit() while clearing lowLevelInitDone/_esp_wifi_started.
 +        WiFi.mode(WIFI_OFF);
-+
 +        dst_mac = "ff:ff:ff:ff:ff:ff";
-+
-+        // Stop radio even if a raw sniffer called esp_wifi_start() directly
-+        // without going through Arduino WiFi. Never call esp_wifi_deinit() or
-+        // esp_netif_deinit() here: Arduino-ESP32 3.x caches lowLevelInitDone
-+        // and esp_netifs[], so deinitializing underneath breaks every future
-+        // WiFi.mode()/scanNetworks()/begin() until reboot.
-+        esp_wifi_set_mode(WIFI_MODE_NULL);
-+        esp_wifi_stop();
 +      #else
 +        esp_wifi_set_promiscuous(false);
 +        WiFi.disconnect();
@@ -35471,7 +36011,25 @@ index c79255d..519c3e7 100644
      }
  
      this->setLEDMode(MODE_OFF);
-@@ -3814,35 +4015,70 @@ String WiFiScan::security_int_to_string(int security_type) {
+@@ -3304,8 +3509,15 @@ void WiFiScan::StopScan(uint8_t scan_mode) {
+     #endif
+ 
+     // Portal teardown is required on headless targets too.
+-    evil_portal_obj.cleanup();
+-    evil_portal_obj.has_ap = false;
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      if (currentScanMode == WIFI_SCAN_EVIL_PORTAL || evil_portal_obj.has_ap) {
++        evil_portal_obj.cleanup();
++        evil_portal_obj.has_ap = false;
++      }
++    #else
++      evil_portal_obj.cleanup();
++      evil_portal_obj.has_ap = false;
++    #endif
+   }
+ 
+   if ((currentScanMode == GPS_TRACKER) ||
+@@ -3814,35 +4026,70 @@ String WiFiScan::security_int_to_string(int security_type) {
  }
  
  void WiFiScan::startPcap(const char* file_name) {
@@ -35548,7 +36106,7 @@ index c79255d..519c3e7 100644
    );
  }
  
-@@ -3859,11 +4095,243 @@ void WiFiScan::setupScanDisplayArea(uint16_t background, uint16_t color) {
+@@ -3859,11 +4106,243 @@ void WiFiScan::setupScanDisplayArea(uint16_t background, uint16_t color) {
      display_obj.print_delay_1 = 15;
      display_obj.print_delay_2 = 10;
      //display_obj.initScrollValues(true);
@@ -35792,20 +36350,40 @@ index c79255d..519c3e7 100644
  void WiFiScan::writeNetworkInfo() {
    buffer_obj.append("\nSSID: " + (String)this->connected_network);
    buffer_obj.append("\nIP address: ");
-@@ -3878,6 +4346,12 @@ void WiFiScan::writeNetworkInfo() {
+@@ -3878,6 +4357,32 @@ void WiFiScan::writeNetworkInfo() {
  }
  
  void WiFiScan::setWiFiMode(wifi_mode_t mode, wifi_promiscuous_cb_t cb) {
 +  #ifdef DEMIURG_MARAUDER_OVERRIDE
-+    // Prevent background STA auto-reconnect if switching directly from a joined
-+    // Wi-Fi network into a passive sniffer (shutdownWiFi() will resync Arduino
-+    // WiFi state cleanly when the scan stops).
++    // Route all sniffer starts through Arduino WiFi.mode() so WiFiGenericClass's
++    // lowLevelInitDone / _esp_wifi_started flags stay 100% in sync with ESP-IDF.
 +    WiFi.setAutoReconnect(false);
++    if (this->wifi_connected || WiFi.status() == WL_CONNECTED) {
++      WiFi.disconnect(false, false, 300);
++      this->wifi_connected = false;
++      this->connected_network = "";
++    }
++    if (mode == WIFI_MODE_NULL) {
++      mode = WIFI_MODE_STA;
++    }
++    WiFi.persistent(false);
++    WiFi.mode(mode);
++    #ifdef HAS_IDF_3
++      esp_wifi_set_country(&country);
++    #endif
++    #if SOC_WIFI_SUPPORT_5G
++      esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
++    #endif
++    this->setMac();
++    esp_wifi_set_promiscuous(true);
++    esp_wifi_set_promiscuous_filter(&filt);
++    esp_wifi_set_promiscuous_rx_cb(cb);
++    return;
 +  #endif
    esp_wifi_set_storage(WIFI_STORAGE_RAM);
    esp_wifi_set_mode(mode);
    esp_wifi_start();
-@@ -3916,14 +4390,35 @@ void WiFiScan::RunPingScan(uint8_t scan_mode, uint16_t color) {
+@@ -3916,14 +4421,35 @@ void WiFiScan::RunPingScan(uint8_t scan_mode, uint16_t color) {
    
    #ifdef HAS_SCREEN
      this->setupScanDisplayArea(TFT_BLACK, color);
@@ -35848,7 +36426,7 @@ index c79255d..519c3e7 100644
    #endif
    this->current_scan_ip = getNetworkIP(this->ip_addr, this->subnet);
    this->last_scan_ip = IPAddress(0, 0, 0, 0);
-@@ -3982,26 +4477,55 @@ void WiFiScan::RunPortScanAll(uint8_t scan_mode, uint16_t color) {
+@@ -3982,26 +4508,55 @@ void WiFiScan::RunPortScanAll(uint8_t scan_mode, uint16_t color) {
    
    #ifdef HAS_SCREEN
      this->setupScanDisplayArea(TFT_BLACK, color);
@@ -35924,7 +36502,7 @@ index c79255d..519c3e7 100644
    #endif
  
    this->current_scan_port = 0;
-@@ -4389,11 +4913,16 @@ void WiFiScan::RunEvilPortal(uint8_t scan_mode, uint16_t color) {
+@@ -4389,11 +4944,16 @@ void WiFiScan::RunEvilPortal(uint8_t scan_mode, uint16_t color) {
  
    #ifdef HAS_SCREEN
      this->setupScanDisplayArea(TFT_WHITE, color);
@@ -35945,7 +36523,7 @@ index c79255d..519c3e7 100644
    #endif
  
    #ifdef HAS_IDF_3
-@@ -4407,26 +4936,40 @@ void WiFiScan::RunEvilPortal(uint8_t scan_mode, uint16_t color) {
+@@ -4407,38 +4967,55 @@ void WiFiScan::RunEvilPortal(uint8_t scan_mode, uint16_t color) {
  
  // Function to start running a beacon scan
  void WiFiScan::RunAPScan(uint8_t scan_mode, uint16_t color) {
@@ -36000,7 +36578,28 @@ index c79255d..519c3e7 100644
    #endif
  
    delete access_points;
-@@ -4496,9 +5039,18 @@ void WiFiScan::RunClearSSIDs() {
+   access_points = new LinkedList<AccessPoint>();
+ 
+-  esp_netif_init();
+-  esp_event_loop_create_default();
+-
+-  esp_wifi_init(&cfg2);
+-  #ifdef HAS_IDF_3
+-    esp_wifi_set_country(&country);
++  #ifndef DEMIURG_MARAUDER_OVERRIDE
++    esp_netif_init();
+     esp_event_loop_create_default();
++    esp_wifi_init(&cfg2);
++    #ifdef HAS_IDF_3
++      esp_wifi_set_country(&country);
++      esp_event_loop_create_default();
++    #endif
++  #else
++    esp_wifi_set_country(&country);
+   #endif
+   this->setWiFiMode(WIFI_MODE_NULL, apSnifferCallbackFull);
+   this->changeChannel(this->set_channel);
+@@ -4496,9 +5073,18 @@ void WiFiScan::RunClearSSIDs() {
  
  void WiFiScan::setMac() {
    wifi_mode_t currentWiFiMode;
@@ -36022,11 +36621,21 @@ index c79255d..519c3e7 100644
  }
  
  void WiFiScan::RunSetMac(uint8_t * mac, bool ap) {
-@@ -4632,7 +5184,229 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
+@@ -4632,17 +5218,239 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
      if (display) {
        //Serial.println(F("Refreshing GPS Data on screen..."));
        #ifdef HAS_SCREEN
 -        const int16_t content_top = (SCREEN_HEIGHT / 3) - 6;
+-        display_obj.tft.setTextWrap(false);
+-        display_obj.tft.setFreeFont(NULL);
+-        display_obj.tft.setTextSize(1);
+-        display_obj.tft.fillRect(0, content_top, SCREEN_WIDTH,
+-                                 SCREEN_HEIGHT - content_top, TFT_BLACK);
+-
+-        if (!gps_obj.getFixStatus()) {
+-          return_val = false;
+-        }
+-
 +        #ifdef DEMIURG_MARAUDER_OVERRIDE
 +          constexpr int16_t area_top = 52;
 +          constexpr int16_t area_bot = 265;
@@ -36250,10 +36859,20 @@ index c79255d..519c3e7 100644
 +          }
 +        #else
 +          const int16_t content_top = (SCREEN_HEIGHT / 3) - 6;
-         display_obj.tft.setTextWrap(false);
-         display_obj.tft.setFreeFont(NULL);
-         display_obj.tft.setTextSize(1);
-@@ -4726,6 +5500,7 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
++        display_obj.tft.setTextWrap(false);
++        display_obj.tft.setFreeFont(NULL);
++        display_obj.tft.setTextSize(1);
++        display_obj.tft.fillRect(0, content_top, SCREEN_WIDTH,
++                                 SCREEN_HEIGHT - content_top, TFT_BLACK);
++
++        if (!gps_obj.getFixStatus()) {
++          return_val = false;
++        }
++
+         if (tracker && !poi) {
+           const bool compact = SCREEN_HEIGHT <= 160 || SCREEN_WIDTH <= 160;
+           const bool expanded = SCREEN_HEIGHT >= 240 && SCREEN_WIDTH >= 200;
+@@ -4726,6 +5534,7 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
            display_obj.tft.println("  Alt: " + String(gps_obj.getAlt()));
            display_obj.tft.println("  D/T: " + gps_obj.getDatetime());
          }
@@ -36261,7 +36880,7 @@ index c79255d..519c3e7 100644
        #endif
  
        // Display to serial
-@@ -4743,6 +5518,15 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
+@@ -4743,6 +5552,15 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
        Serial.println("  Lon: " + gps_obj.getLon());
        Serial.println("  Alt: " + (String)gps_obj.getAlt());
        Serial.println("  D/T: " + gps_obj.getDatetime());
@@ -36277,7 +36896,7 @@ index c79255d..519c3e7 100644
        if (tracker && !poi) {
          Serial.println(" Dist: " + String(this->gps_tracker_stats.distanceMeters(), 1) + " m");
          Serial.println(" Speed: " + String(this->gps_tracker_stats.speedMetersPerSecond() * 3.6f, 1) + " km/h");
-@@ -4757,6 +5541,61 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
+@@ -4757,6 +5575,61 @@ bool WiFiScan::RunGPSInfo(bool tracker, bool display, bool poi) {
  
  void WiFiScan::RunGPSNmea() {
    #ifdef HAS_GPS
@@ -36339,7 +36958,7 @@ index c79255d..519c3e7 100644
      LinkedList<nmea_sentence_t> *buffer=gps_obj.get_queue();
      bool queue_enabled=gps_obj.queue_enabled();
  
-@@ -4940,6 +5779,14 @@ void WiFiScan::RunAPInfo(uint16_t index, bool do_display) {
+@@ -4940,6 +5813,14 @@ void WiFiScan::RunAPInfo(uint16_t index, bool do_display) {
        display_obj.tft.println("  Frames: " + (String)access_point.packets);
        display_obj.tft.println("Stations: " + (String)access_point.stations->size());
        display_obj.tft.println("   Brand: " + (String)access_point.man);
@@ -36354,7 +36973,7 @@ index c79255d..519c3e7 100644
        display_obj.tft.print(F("Complete EAPOL: "));
        if (this->getCompleteEapol(index) > 0)
          display_obj.tft.println(F("TRUE"));
-@@ -4973,11 +5820,22 @@ void WiFiScan::RunInfo() {
+@@ -4973,11 +5854,22 @@ void WiFiScan::RunInfo() {
    const String app_partition = running_partition ? String(running_partition->label) : String("unknown");
  
    #ifdef HAS_SCREEN
@@ -36382,7 +37001,7 @@ index c79255d..519c3e7 100644
      display_obj.tft.println(text_table4[20]);
      display_obj.tft.println(text_table4[21] + display_obj.version_number);
      display_obj.tft.println("Hardware: " + (String)HARDWARE_NAME);
-@@ -5015,16 +5873,30 @@ void WiFiScan::RunInfo() {
+@@ -5015,16 +5907,30 @@ void WiFiScan::RunInfo() {
  
    #if defined(HAS_SD)
      if (sd_obj.supported) {
@@ -36423,7 +37042,7 @@ index c79255d..519c3e7 100644
      } else {
        #ifdef HAS_SCREEN
          display_obj.tft.println(text_table4[30]);
-@@ -5093,11 +5965,13 @@ void WiFiScan::RunPacketMonitor(uint8_t scan_mode, uint16_t color) {
+@@ -5093,11 +5999,13 @@ void WiFiScan::RunPacketMonitor(uint8_t scan_mode, uint16_t color) {
      led_obj.setMode(MODE_SNIFF);
    #endif*/
  
@@ -36441,7 +37060,7 @@ index c79255d..519c3e7 100644
  
    // GCOVR_EXCL_START -- Packet Monitor presentation requires a hardware TFT.
    #if defined(HAS_SCREEN) && (defined(HAS_ILI9341) || \
-@@ -5123,59 +5997,79 @@ void WiFiScan::RunPacketMonitor(uint8_t scan_mode, uint16_t color) {
+@@ -5123,59 +6031,79 @@ void WiFiScan::RunPacketMonitor(uint8_t scan_mode, uint16_t color) {
        this->prepareScanStage(TFT_GREEN, TFT_BLACK);
      }
    #elif defined(HAS_ILI9341)
@@ -36570,7 +37189,7 @@ index c79255d..519c3e7 100644
    #else // Non touch
      #ifdef HAS_SCREEN
        this->setupScanDisplayArea(TFT_WHITE, color);
-@@ -5278,15 +6172,19 @@ void WiFiScan::RunEapolScan(uint8_t scan_mode, uint16_t color) {
+@@ -5278,15 +6206,19 @@ void WiFiScan::RunEapolScan(uint8_t scan_mode, uint16_t color) {
      startPcap("eapol");
      
      #ifdef HAS_SCREEN
@@ -36598,7 +37217,7 @@ index c79255d..519c3e7 100644
      #endif
  //  #endif
  
-@@ -5328,12 +6226,16 @@ void WiFiScan::RunPineScan(uint8_t scan_mode, uint16_t color) {
+@@ -5328,12 +6260,16 @@ void WiFiScan::RunPineScan(uint8_t scan_mode, uint16_t color) {
    #endif*/
    
    #ifdef HAS_SCREEN
@@ -36620,7 +37239,7 @@ index c79255d..519c3e7 100644
    #endif
    
    esp_wifi_init(&cfg2);
-@@ -5364,12 +6266,16 @@ void WiFiScan::RunMultiSSIDScan(uint8_t scan_mode, uint16_t color) {
+@@ -5364,12 +6300,16 @@ void WiFiScan::RunMultiSSIDScan(uint8_t scan_mode, uint16_t color) {
    this->setLEDMode(MODE_SNIFF);
    
    #ifdef HAS_SCREEN
@@ -36642,7 +37261,7 @@ index c79255d..519c3e7 100644
    #endif
    
    esp_wifi_init(&cfg2);
-@@ -5389,12 +6295,16 @@ void WiFiScan::RunPwnScan(uint8_t scan_mode, uint16_t color) {
+@@ -5389,12 +6329,16 @@ void WiFiScan::RunPwnScan(uint8_t scan_mode, uint16_t color) {
    this->setLEDMode(MODE_SNIFF);
  
    #ifdef HAS_SCREEN
@@ -36664,7 +37283,7 @@ index c79255d..519c3e7 100644
    #endif
    
    esp_wifi_init(&cfg2);
-@@ -6456,15 +7366,17 @@ void WiFiScan::executeWarDrive() {
+@@ -6456,15 +7400,17 @@ void WiFiScan::executeWarDrive() {
          if ((this->wardrive_channel_index + 1) % 4 == 0) {
            this->wifi_initialized = true;
            this->shutdownWiFi();
@@ -36691,7 +37310,7 @@ index c79255d..519c3e7 100644
            this->wifi_initialized = true;
            #ifdef HAS_IDF_3
              esp_wifi_set_country(&country);
-@@ -6575,9 +7487,20 @@ void WiFiScan::renderWardriveGeofenceState() {
+@@ -6575,9 +7521,20 @@ void WiFiScan::renderWardriveGeofenceState() {
      // Rebuild the normal wardrive chrome on both entry and exit so no font,
      // text-size, or stale pixels leak between the overlay and scan UI.
      this->setupScanDisplayArea(TFT_WHITE, TFT_GREEN);
@@ -36715,7 +37334,7 @@ index c79255d..519c3e7 100644
      #endif
      display_obj.tft.setFreeFont(NULL);
      display_obj.tft.setTextSize(1);
-@@ -6589,7 +7512,9 @@ void WiFiScan::renderWardriveGeofenceState() {
+@@ -6589,7 +7546,9 @@ void WiFiScan::renderWardriveGeofenceState() {
  void WiFiScan::drawWardriveGeofenceBadge() {
    #ifdef HAS_SCREEN
      const int16_t badge_height = 12;
@@ -36726,7 +37345,7 @@ index c79255d..519c3e7 100644
        // Keep the badge immediately above the 50 px POI touch control.
        const int16_t badge_y = (SCREEN_HEIGHT - 64 > STATUS_BAR_WIDTH * 2) ?
          SCREEN_HEIGHT - 64 : STATUS_BAR_WIDTH * 2;
-@@ -6614,17 +7539,27 @@ void WiFiScan::drawWardriveGeofenceBadge() {
+@@ -6614,17 +7573,27 @@ void WiFiScan::drawWardriveGeofenceBadge() {
  
  void WiFiScan::openPoiFile() {
    #if defined(HAS_GPS) && defined(HAS_SD)
@@ -36757,7 +37376,7 @@ index c79255d..519c3e7 100644
    #endif
  }
  
-@@ -6632,13 +7567,18 @@ void WiFiScan::closePoiFile() {
+@@ -6632,13 +7601,18 @@ void WiFiScan::closePoiFile() {
    #if defined(HAS_GPS) && defined(HAS_SD)
      if (poiFileOpen) {
        if (poiCount > 0) {
@@ -36778,7 +37397,7 @@ index c79255d..519c3e7 100644
        }
        poiFileOpen = false;
        poiCount = 0;
-@@ -6657,6 +7597,15 @@ void WiFiScan::tagPOI(const char* label) {
+@@ -6657,6 +7631,15 @@ void WiFiScan::tagPOI(const char* label) {
      if (!poiFileOpen) {
        return;
      }
@@ -36794,7 +37413,7 @@ index c79255d..519c3e7 100644
      poiCount++;
      String poiLabel;
      if (label == nullptr || strlen(label) == 0)
-@@ -6668,7 +7617,7 @@ void WiFiScan::tagPOI(const char* label) {
+@@ -6668,7 +7651,7 @@ void WiFiScan::tagPOI(const char* label) {
      datetime.replace(" ", "T");
      datetime += "Z";
  
@@ -36803,7 +37422,7 @@ index c79255d..519c3e7 100644
      if (poiFile) {
        poiFile.print("  <wpt lat=\"" + gps_obj.getLat() + "\" lon=\"" + gps_obj.getLon() + "\">\n");
        poiFile.print("    <ele>" + String(gps_obj.getAlt(), 2) + "</ele>\n");
-@@ -6676,6 +7625,9 @@ void WiFiScan::tagPOI(const char* label) {
+@@ -6676,6 +7659,9 @@ void WiFiScan::tagPOI(const char* label) {
        poiFile.print("    <name>" + poiLabel + "</name>\n");
        poiFile.print("  </wpt>\n");
        poiFile.close();
@@ -36813,7 +37432,7 @@ index c79255d..519c3e7 100644
      }
      Serial.println("POI tagged: " + poiLabel + " (" + gps_obj.getLat() + ", " + gps_obj.getLon() + ")");
    #endif
-@@ -6805,43 +7757,59 @@ void WiFiScan::displayWardriveStats() {
+@@ -6805,43 +7791,59 @@ void WiFiScan::displayWardriveStats() {
    #ifdef HAS_SCREEN
      #ifdef HAS_GPS
        uint8_t line_count = 0;
@@ -36904,7 +37523,7 @@ index c79255d..519c3e7 100644
        #endif
        display_obj.tft.setTextColor(TFT_WHITE, TFT_BLACK);
  
-@@ -6854,8 +7822,8 @@ void WiFiScan::displayWardriveStats() {
+@@ -6854,8 +7856,8 @@ void WiFiScan::displayWardriveStats() {
          display_obj.tft.println("Size: " + (String)((float)sd_obj.getFile(buffer_obj.getFileName()).size() / 1024) + "KB");
        #endif
  
@@ -36915,7 +37534,7 @@ index c79255d..519c3e7 100644
          display_obj.tft.drawRect(0, SCREEN_HEIGHT - 50, SCREEN_WIDTH, 50, TFT_MAGENTA);
          display_obj.tft.setTextSize(2);
          display_obj.tft.setTextColor(TFT_MAGENTA, TFT_BLACK);
-@@ -6873,8 +7841,11 @@ void WiFiScan::displayWardriveStats() {
+@@ -6873,8 +7875,11 @@ void WiFiScan::displayWardriveStats() {
  
  // Function to start running a beacon scan
  void WiFiScan::RunBeaconScan(uint8_t scan_mode, uint16_t color) {
@@ -36929,7 +37548,7 @@ index c79255d..519c3e7 100644
    else if (scan_mode == WIFI_SCAN_WAR_DRIVE) {
      #ifdef HAS_GPS
        if (gps_obj.getGpsModuleStatus()) {
-@@ -6892,27 +7863,45 @@ void WiFiScan::RunBeaconScan(uint8_t scan_mode, uint16_t color) {
+@@ -6892,27 +7897,45 @@ void WiFiScan::RunBeaconScan(uint8_t scan_mode, uint16_t color) {
    this->setLEDMode(MODE_SNIFF);
    
    #ifdef HAS_SCREEN
@@ -36991,7 +37610,7 @@ index c79255d..519c3e7 100644
      //}
    #endif
  
-@@ -6943,33 +7932,47 @@ void WiFiScan::RunRawScan(uint8_t scan_mode, uint16_t color) {
+@@ -6943,33 +7966,47 @@ void WiFiScan::RunRawScan(uint8_t scan_mode, uint16_t color) {
    this->setLEDMode(MODE_SNIFF);
    
    #ifdef HAS_SCREEN
@@ -37062,7 +37681,7 @@ index c79255d..519c3e7 100644
      #endif
    #endif
    
-@@ -6990,16 +7993,20 @@ void WiFiScan::RunDeauthScan(uint8_t scan_mode, uint16_t color) {
+@@ -6990,16 +8027,20 @@ void WiFiScan::RunDeauthScan(uint8_t scan_mode, uint16_t color) {
    this->setLEDMode(MODE_SNIFF);
    
    #ifdef HAS_SCREEN
@@ -37092,7 +37711,7 @@ index c79255d..519c3e7 100644
    #endif
    
    esp_wifi_init(&cfg2);
-@@ -7023,12 +8030,23 @@ void WiFiScan::RunSAEScan(uint8_t scan_mode, uint16_t color) {
+@@ -7023,12 +8064,23 @@ void WiFiScan::RunSAEScan(uint8_t scan_mode, uint16_t color) {
    this->setLEDMode(MODE_SNIFF);
    
    #ifdef HAS_SCREEN
@@ -37121,7 +37740,7 @@ index c79255d..519c3e7 100644
    #endif
  
    if (scan_mode == WIFI_ATTACK_SAE_COMMIT)
-@@ -7109,28 +8127,44 @@ void WiFiScan::RunProbeScan(uint8_t scan_mode, uint16_t color) {
+@@ -7109,28 +8161,44 @@ void WiFiScan::RunProbeScan(uint8_t scan_mode, uint16_t color) {
    this->setLEDMode(MODE_SNIFF);
    
    #ifdef HAS_SCREEN
@@ -37186,7 +37805,7 @@ index c79255d..519c3e7 100644
      //}
    #endif
    
-@@ -7154,12 +8188,17 @@ void WiFiScan::RunFindMyLive(uint8_t scan_mode, uint16_t color) {
+@@ -7154,12 +8222,17 @@ void WiFiScan::RunFindMyLive(uint8_t scan_mode, uint16_t color) {
    #ifdef HAS_BT
      #ifdef HAS_SCREEN
        this->setupScanDisplayArea(TFT_BLACK, color);
@@ -37209,7 +37828,7 @@ index c79255d..519c3e7 100644
        #endif
        display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
      #endif
-@@ -7182,13 +8221,18 @@ void WiFiScan::RunSourApple(uint8_t scan_mode, uint16_t color) {
+@@ -7182,13 +8255,18 @@ void WiFiScan::RunSourApple(uint8_t scan_mode, uint16_t color) {
  
      #ifdef HAS_SCREEN
        this->setupScanDisplayArea(TFT_BLACK, color);
@@ -37234,7 +37853,7 @@ index c79255d..519c3e7 100644
        #endif
        display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
      #endif
-@@ -7202,22 +8246,34 @@ void WiFiScan::RunSwiftpairSpam(uint8_t scan_mode, uint16_t color) {
+@@ -7202,22 +8280,34 @@ void WiFiScan::RunSwiftpairSpam(uint8_t scan_mode, uint16_t color) {
    #ifdef HAS_BT
      #ifdef HAS_SCREEN
        this->setupScanDisplayArea(TFT_BLACK, color);
@@ -37285,7 +37904,7 @@ index c79255d..519c3e7 100644
          #endif
        #endif
        display_obj.tft.setTextColor(TFT_GREEN, TFT_BLACK);
-@@ -7265,31 +8321,46 @@ void WiFiScan::RunBluetoothScan(uint8_t scan_mode, uint16_t color) {
+@@ -7265,31 +8355,46 @@ void WiFiScan::RunBluetoothScan(uint8_t scan_mode, uint16_t color) {
  
        #ifdef HAS_SCREEN
          this->setupScanDisplayArea(TFT_BLACK, color);
@@ -37357,7 +37976,7 @@ index c79255d..519c3e7 100644
            #endif
          #endif
          display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
-@@ -7619,8 +8690,19 @@ void WiFiScan::apSnifferCallbackFull(void* buf, wifi_promiscuous_pkt_type_t type
+@@ -7619,8 +8724,19 @@ void WiFiScan::apSnifferCallbackFull(void* buf, wifi_promiscuous_pkt_type_t type
          #endif
  
          Serial.print(F(" ESSID: "));
@@ -37378,7 +37997,7 @@ index c79255d..519c3e7 100644
          else {
            for (int i = 0; i < snifferPacket->payload[37]; i++)
            {
-@@ -7819,18 +8901,32 @@ void WiFiScan::apSnifferCallbackFull(void* buf, wifi_promiscuous_pkt_type_t type
+@@ -7819,18 +8935,32 @@ void WiFiScan::apSnifferCallbackFull(void* buf, wifi_promiscuous_pkt_type_t type
        Serial.print(ap_addr);
        Serial.print(F(" -> sta: "));
        getMAC(sta_addr, snifferPacket->payload, 4);
@@ -37413,7 +38032,7 @@ index c79255d..519c3e7 100644
  
      display_string.concat(" -> ");
      display_string.concat(screenName(access_points->get(ap_index).essid));
-@@ -8781,7 +9877,7 @@ void WiFiScan::saeAttackLoop(uint32_t currentTime) {
+@@ -8781,7 +9911,7 @@ void WiFiScan::saeAttackLoop(uint32_t currentTime) {
          display_obj.tft.setCursor(0, (STATUS_BAR_WIDTH * 3) + CHAR_WIDTH + EXT_BUTTON_WIDTH);
        #endif
  
@@ -37422,7 +38041,7 @@ index c79255d..519c3e7 100644
          display_obj.tft.setTextSize(3);
        #else
          display_obj.tft.setTextSize(2);
-@@ -9058,6 +10154,9 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+@@ -9058,6 +10188,9 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
            return;
          }
          else if (wifi_scan_obj.currentScanMode == WIFI_SCAN_AP) {
@@ -37432,7 +38051,7 @@ index c79255d..519c3e7 100644
            delay(random(0, 10));
            Serial.print(snifferPacket->rx_ctrl.rssi);
            Serial.print(F(" Ch: "));
-@@ -9110,6 +10209,9 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+@@ -9110,6 +10243,9 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
        else if (snifferPacket->payload[0] == 0x40) {
          if (wifi_scan_obj.currentScanMode == WIFI_SCAN_PROBE) {
            String probe_req_essid;
@@ -37442,7 +38061,7 @@ index c79255d..519c3e7 100644
  
            delay(random(0, 10));
            Serial.print(snifferPacket->rx_ctrl.rssi);
-@@ -9117,18 +10219,46 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+@@ -9117,18 +10253,46 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
            Serial.print(snifferPacket->rx_ctrl.channel);
            Serial.print(F(" Client: "));
            Serial.print(addr);
@@ -37494,7 +38113,7 @@ index c79255d..519c3e7 100644
  
            if (probe_req_essid.length() > 0) {
                bool essidExist = false;
-@@ -9153,10 +10283,12 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+@@ -9153,10 +10317,12 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
            // The same characters print from previous lines so I just overwrite them
            // with spaces.
            #ifdef HAS_SCREEN
@@ -37511,7 +38130,7 @@ index c79255d..519c3e7 100644
        
              display_obj.queueLine(display_string);
            #endif
-@@ -9429,6 +10561,9 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+@@ -9429,6 +10595,9 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
    else if (wifi_scan_obj.currentScanMode == WIFI_SCAN_DEAUTH) {
      if (type == WIFI_PKT_MGMT) {
        if ((snifferPacket->payload[0] == 0xA0 || snifferPacket->payload[0] == 0xC0 )) {
@@ -37521,7 +38140,7 @@ index c79255d..519c3e7 100644
          Serial.print(snifferPacket->rx_ctrl.rssi);
          Serial.print(F(" Ch: "));
          Serial.print((String)snifferPacket->rx_ctrl.channel + " ");
-@@ -9437,14 +10572,39 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
+@@ -9437,14 +10606,39 @@ void WiFiScan::beaconSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type
          Serial.print(macToString(dst_addr));
  
          #ifdef HAS_SCREEN
@@ -37568,7 +38187,7 @@ index c79255d..519c3e7 100644
  
            for (int i = 0; i < 19 - snifferPacket->payload[37]; i++)
            {
-@@ -11047,6 +12207,20 @@ bool WiFiScan::filterActive() {
+@@ -11047,6 +12241,20 @@ bool WiFiScan::filterActive() {
      }
  
      void WiFiScan::drawPacketMonitorGraphs() {
@@ -37589,7 +38208,7 @@ index c79255d..519c3e7 100644
        #if defined(MARAUDER_MINI_V3) || defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
          const int16_t graph_top = 28;
        #else
-@@ -11062,6 +12236,12 @@ bool WiFiScan::filterActive() {
+@@ -11062,6 +12270,12 @@ bool WiFiScan::filterActive() {
      }
  
      void WiFiScan::drawPacketMonitorControls() {
@@ -37602,7 +38221,7 @@ index c79255d..519c3e7 100644
        #if defined(MARAUDER_MINI_V3) || defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
          display_obj.tft.fillRect(0, 0, SCREEN_WIDTH, 28, TFT_BLACK);
        #else
-@@ -11094,6 +12274,20 @@ bool WiFiScan::filterActive() {
+@@ -11094,6 +12308,20 @@ bool WiFiScan::filterActive() {
    #if defined(HAS_ILI9341) || (defined(MARAUDER_MINI_V3) && !defined(DUAL_MINI_C5)) || \
        defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
    void WiFiScan::packetMonitorMain(uint32_t currentTime) {
@@ -37623,7 +38242,7 @@ index c79255d..519c3e7 100644
      #ifdef HAS_ILI9341
        const int8_t b = this->checkAnalyzerButtons(currentTime);
  
-@@ -11177,16 +12371,26 @@ void WiFiScan::channelHop(bool filtered, bool ranged) {
+@@ -11177,16 +12405,26 @@ void WiFiScan::channelHop(bool filtered, bool ranged) {
    int top_chan = 0;
    int bot_chan = 0;
  
@@ -37660,7 +38279,7 @@ index c79255d..519c3e7 100644
  
    if (!filtered) {
      #ifndef HAS_DUAL_BAND
-@@ -11302,6 +12506,12 @@ void WiFiScan::signalAnalyzerLoop(uint32_t tick) {
+@@ -11302,6 +12540,12 @@ void WiFiScan::signalAnalyzerLoop(uint32_t tick) {
      }
      
      #ifdef HAS_ILI9341
@@ -37673,7 +38292,7 @@ index c79255d..519c3e7 100644
        int8_t b = this->checkAnalyzerButtons(millis());
  
        if (b == EXIT_BUTTON_INDEX) {
-@@ -11364,6 +12574,28 @@ void WiFiScan::signalAnalyzerLoop(uint32_t tick) {
+@@ -11364,6 +12608,28 @@ void WiFiScan::signalAnalyzerLoop(uint32_t tick) {
  
  void WiFiScan::drawChannelLine() {
    #ifdef HAS_SCREEN
@@ -37702,7 +38321,7 @@ index c79255d..519c3e7 100644
      display_obj.tft.fillRect(0, SCREEN_HEIGHT - GRAPH_VERT_LIM - (CHAR_WIDTH * 2), SCREEN_WIDTH, (CHAR_WIDTH * 2) - 1, TFT_BLACK);
      #ifndef HAS_DUAL_BAND
        for (int i = 1; i < CHAN_PER_PAGE + 1; i++) {
-@@ -11411,6 +12643,12 @@ void WiFiScan::channelActivityLoop(uint32_t tick) {
+@@ -11411,6 +12677,12 @@ void WiFiScan::channelActivityLoop(uint32_t tick) {
      }
  
      #ifdef HAS_ILI9341
@@ -37715,7 +38334,7 @@ index c79255d..519c3e7 100644
        int8_t b = this->checkAnalyzerButtons(millis());
  
        if (b == EXIT_BUTTON_INDEX) {
-@@ -11475,6 +12713,12 @@ void WiFiScan::channelActivityLoop(uint32_t tick) {
+@@ -11475,6 +12747,12 @@ void WiFiScan::channelActivityLoop(uint32_t tick) {
      }
  
      #ifdef HAS_ILI9341
@@ -37728,7 +38347,7 @@ index c79255d..519c3e7 100644
        int8_t b = this->checkAnalyzerButtons(millis());
  
        if (b == EXIT_BUTTON_INDEX) {
-@@ -11545,42 +12789,90 @@ void WiFiScan::displayAnalyzerString(String str) {
+@@ -11545,42 +12823,90 @@ void WiFiScan::displayAnalyzerString(String str) {
  
  void WiFiScan::renderRawStats() {
    #ifdef HAS_SCREEN
@@ -37850,7 +38469,7 @@ index c79255d..519c3e7 100644
    #endif
  
    Serial.println("     Mgmt: " + (String)this->mgmt_frames);
-@@ -11603,6 +12895,54 @@ void WiFiScan::renderRawStats() {
+@@ -11603,6 +12929,54 @@ void WiFiScan::renderRawStats() {
  }
  
  void WiFiScan::renderPacketRate() {
@@ -37905,7 +38524,7 @@ index c79255d..519c3e7 100644
    uint8_t line_count = 0;
    #ifdef HAS_SCREEN
      display_obj.tft.fillRect(0,
-@@ -11649,6 +12989,12 @@ void WiFiScan::packetRateLoop(uint32_t tick) {
+@@ -11649,6 +13023,12 @@ void WiFiScan::packetRateLoop(uint32_t tick) {
    }
  
    #ifdef HAS_ILI9341
@@ -37918,7 +38537,7 @@ index c79255d..519c3e7 100644
      int8_t b = this->checkAnalyzerButtons(millis());
  
      if (b == EXIT_BUTTON_INDEX) {
-@@ -11802,7 +13148,14 @@ static err_t requestStationARP(struct netif* station, const ip4_addr_t* ip) {
+@@ -11802,7 +13182,14 @@ static err_t requestStationARP(struct netif* station, const ip4_addr_t* ip) {
  
      requestStationARP(netif_interface, &lwip_ip);
  
@@ -37934,7 +38553,7 @@ index c79255d..519c3e7 100644
  
      if (this->readARP(ip_addr))
        return true;
-@@ -11831,12 +13184,32 @@ static err_t requestStationARP(struct netif* station, const ip4_addr_t* ip) {
+@@ -11831,12 +13218,32 @@ static err_t requestStationARP(struct netif* station, const ip4_addr_t* ip) {
  
        requestStationARP(netif_interface, &lwip_ip);
  
@@ -37969,7 +38588,7 @@ index c79255d..519c3e7 100644
  
          this->arp_count = 0;
  
-@@ -11847,6 +13220,29 @@ static err_t requestStationARP(struct netif* station, const ip4_addr_t* ip) {
+@@ -11847,6 +13254,29 @@ static err_t requestStationARP(struct netif* station, const ip4_addr_t* ip) {
            if (this->readARP(check_ip)) {
              marauder::memoryGuardedAdd(ipList, check_ip);
              output_line = check_ip.toString();
@@ -37999,7 +38618,7 @@ index c79255d..519c3e7 100644
              display_string.concat(output_line);
              uint8_t temp_len = display_string.length();
              for (uint8_t i = 0; i < 40 - temp_len; i++)
-@@ -11902,22 +13298,52 @@ void WiFiScan::pingScan(uint8_t scan_mode) {
+@@ -11902,22 +13332,52 @@ void WiFiScan::pingScan(uint8_t scan_mode) {
    String output_line = "";
  
    if (scan_mode == WIFI_PING_SCAN) {
@@ -38052,7 +38671,7 @@ index c79255d..519c3e7 100644
          this->finishNetworkScanDisplay("hosts up"); // GCOVR_EXCL_LINE
        }
      }
-@@ -11940,15 +13366,28 @@ void WiFiScan::pingScan(uint8_t scan_mode) {
+@@ -11940,15 +13400,28 @@ void WiFiScan::pingScan(uint8_t scan_mode) {
        targ_port = 3389;
  
      // GCOVR_EXCL_START -- service discovery requires a live lwIP station interface.
@@ -38081,7 +38700,7 @@ index c79255d..519c3e7 100644
      }
      else {
        if (!this->scan_complete) {
-@@ -11962,8 +13401,19 @@ void WiFiScan::pingScan(uint8_t scan_mode) {
+@@ -11962,8 +13435,19 @@ void WiFiScan::pingScan(uint8_t scan_mode) {
  
  void WiFiScan::portScan(uint8_t scan_mode, uint16_t targ_port) {
    if (scan_mode == WIFI_PORT_SCAN_ALL) {
@@ -38101,7 +38720,7 @@ index c79255d..519c3e7 100644
        if (this->current_scan_port % 1000 == 0) {
          Serial.print(F("Checking IP: "));
          Serial.print(this->current_scan_ip);
-@@ -12000,6 +13450,56 @@ void WiFiScan::updateTrackerUI() {
+@@ -12000,6 +13484,56 @@ void WiFiScan::updateTrackerUI() {
    uint8_t n = this->build_top10_for_ui(ui_list, MacSortMode::MOST_FRAMES);
  
    #ifdef HAS_SCREEN
@@ -38158,7 +38777,7 @@ index c79255d..519c3e7 100644
  
      display_obj.tft.setCursor(0, (STATUS_BAR_WIDTH * 1) + CHAR_WIDTH + EXT_BUTTON_WIDTH + 1);
  
-@@ -12153,12 +13653,12 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
+@@ -12153,12 +13687,12 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
    // GCOVR_EXCL_STOP
  
    bool WiFiScan::sidecarExists(String filePath, String service) {
@@ -38173,7 +38792,7 @@ index c79255d..519c3e7 100644
      if (f) {
        #ifdef HAS_GPS
          f.println("uploaded=" + gps_obj.getDatetime());
-@@ -12238,7 +13738,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
+@@ -12238,7 +13772,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
      #endif
      delay(100);
  
@@ -38182,7 +38801,7 @@ index c79255d..519c3e7 100644
        #ifdef HAS_SCREEN
        display_obj.showCenterText(String(filePath + " not found").c_str(), TFT_HEIGHT / 2, true);
        delay(2000);
-@@ -12258,7 +13758,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
+@@ -12258,7 +13792,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
        return false;
      }
  
@@ -38191,7 +38810,7 @@ index c79255d..519c3e7 100644
      if (!fileToUpload) {
        #ifdef HAS_SCREEN
        display_obj.clearScreen();
-@@ -12430,7 +13930,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
+@@ -12430,7 +13964,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
  
      delay(100);
  
@@ -38200,7 +38819,7 @@ index c79255d..519c3e7 100644
        #ifdef HAS_SCREEN
        display_obj.clearScreen();
        display_obj.showCenterText(String(filePath + " not found").c_str(), TFT_HEIGHT / 2, true);
-@@ -12440,7 +13940,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
+@@ -12440,7 +13974,7 @@ uint16_t WiFiScan::rssiToColor(int8_t rssi) {
        return false;
      }
  
@@ -38209,7 +38828,7 @@ index c79255d..519c3e7 100644
      if (!fileToUpload) {
        #ifdef HAS_SCREEN
        display_obj.clearScreen();
-@@ -12725,6 +14225,54 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
+@@ -12725,6 +14259,54 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
      else
        return;
  
@@ -38264,7 +38883,7 @@ index c79255d..519c3e7 100644
      display_obj.tft.fillRect(0, (TFT_HEIGHT / 3), TFT_WIDTH, TFT_HEIGHT / 3, TFT_BLACK);
  
      #ifdef HAS_BT
-@@ -12745,7 +14293,7 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
+@@ -12745,7 +14327,7 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
                display_obj.showCenterText(screenIdentifier(this->fox_hunt_target.name).c_str(), (TFT_HEIGHT / 4), false, 2);
              #endif
  
@@ -38273,7 +38892,7 @@ index c79255d..519c3e7 100644
                display_obj.tft.setTextSize(2);
              #else
                display_obj.tft.setTextSize(3);
-@@ -12753,7 +14301,7 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
+@@ -12753,7 +14335,7 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
  
              display_obj.tft.setTextColor(rssiToColorScaled(targ_rssi), TFT_BLACK);
  
@@ -38282,7 +38901,7 @@ index c79255d..519c3e7 100644
                display_obj.showCenterText(String(targ_rssi).c_str(), (TFT_HEIGHT / 3), false, 2);
              #else
                display_obj.showCenterText(String(targ_rssi).c_str(), (TFT_HEIGHT / 3), false, 3);
-@@ -12793,7 +14341,7 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
+@@ -12793,7 +14375,7 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
              display_obj.showCenterText(screenIdentifier(this->fox_hunt_target.name).c_str(), (TFT_HEIGHT / 4), false, 2);
            #endif
  
@@ -38291,7 +38910,7 @@ index c79255d..519c3e7 100644
              display_obj.tft.setTextSize(2);
            #else
              display_obj.tft.setTextSize(3);
-@@ -12801,7 +14349,7 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
+@@ -12801,7 +14383,7 @@ void WiFiScan::runFoxHunt(uint32_t currentTime) {
  
            display_obj.tft.setTextColor(rssiToColorScaled(targ_rssi), TFT_BLACK);
  
@@ -38300,7 +38919,7 @@ index c79255d..519c3e7 100644
              display_obj.showCenterText(String(targ_rssi).c_str(), (TFT_HEIGHT / 3), false, 2);
            #else
              display_obj.showCenterText(String(targ_rssi).c_str(), (TFT_HEIGHT / 3), false, 3);
-@@ -12827,7 +14375,12 @@ void WiFiScan::main(uint32_t currentTime)
+@@ -12827,7 +14409,12 @@ void WiFiScan::main(uint32_t currentTime)
    (currentScanMode == WIFI_SCAN_DEAUTH) ||
    (currentScanMode == WIFI_SCAN_ALL))
    {
@@ -38314,7 +38933,7 @@ index c79255d..519c3e7 100644
        initTime = millis();
        channelHop();
      }
-@@ -12838,12 +14391,20 @@ void WiFiScan::main(uint32_t currentTime)
+@@ -12838,12 +14425,20 @@ void WiFiScan::main(uint32_t currentTime)
          this->signalAnalyzerLoop(currentTime);
        #endif
      }
@@ -38335,7 +38954,7 @@ index c79255d..519c3e7 100644
    }
    else if (currentScanMode == BT_SCAN_FOX_HUNT) {
      this->runFoxHunt(currentTime);
-@@ -13162,7 +14723,12 @@ void WiFiScan::main(uint32_t currentTime)
+@@ -13162,7 +14757,12 @@ void WiFiScan::main(uint32_t currentTime)
      }
    }
    else if (currentScanMode == WIFI_SCAN_GPS_DATA) {
@@ -38756,7 +39375,7 @@ index 435a4e1..7f44782 100644
 +
  #endif
 diff --git a/esp32_marauder/esp32_marauder.ino b/esp32_marauder/esp32_marauder.ino
-index b5ca37d..9f8b596 100644
+index b5ca37d..7a8f5c7 100644
 --- a/esp32_marauder/esp32_marauder.ino
 +++ b/esp32_marauder/esp32_marauder.ino
 @@ -21,6 +21,13 @@ https://www.online-utility.org/image/convert/to/XBM
@@ -38848,7 +39467,35 @@ index b5ca37d..9f8b596 100644
      #if defined(MARAUDER_CARDPUTER) || defined(MARAUDER_CARDPUTER_ADV)
        display_obj.clearScreen();
      #endif
-@@ -555,6 +587,18 @@ void loop()
+@@ -507,6 +539,27 @@ void setup()
+   menu_function_obj.changeMenu(menu_function_obj.current_menu);*/
+ 
+   wifi_scan_obj.StartScan(WIFI_SCAN_OFF);
++
++  #ifdef DEMIURG_MARAUDER_OVERRIDE
++    {
++      const String home_ssid = settings_obj.getHomeWifiSsid();
++      if (home_ssid.length() > 0) {
++        String home_pw;
++        if (settings_obj.findSavedWifiPassword(home_ssid, home_pw)) {
++          Serial.println("[PROFILE] Auto-connecting to Home WiFi: " + home_ssid);
++          if (wifi_scan_obj.joinWiFi(home_ssid, home_pw, false, false)) {
++            Serial.println("[PROFILE] Home WiFi connected!");
++          } else {
++            Serial.println("[PROFILE] Home WiFi unavailable — staying offline.");
++          }
++          #ifdef HAS_SCREEN
++            menu_function_obj.drawStatusBar();
++            menu_function_obj.changeMenu(menu_function_obj.current_menu, true);
++          #endif
++        }
++      }
++    }
++  #endif
+   
+   cli_obj.RunSetup();
+ }
+@@ -555,6 +608,18 @@ void loop()
      gps_obj.main();
    #endif
  
@@ -38867,7 +39514,7 @@ index b5ca37d..9f8b596 100644
    // Save buffer to SD and/or serial
    buffer_obj.save();
  
-@@ -562,7 +606,11 @@ void loop()
+@@ -562,7 +627,11 @@ void loop()
      battery_obj.main(currentTime);
    #endif
    if ((wifi_scan_obj.currentScanMode != WIFI_PACKET_MONITOR) ||
@@ -38894,10 +39541,18 @@ index 0000000..047c420
 +storage,  data, spiffs,  0x490000, 0x1B60000,
 +coredump, data, coredump,0x1FF0000,0x10000,
 diff --git a/esp32_marauder/settings.cpp b/esp32_marauder/settings.cpp
-index d5f1101..e730555 100644
+index d5f1101..76c7961 100644
 --- a/esp32_marauder/settings.cpp
 +++ b/esp32_marauder/settings.cpp
-@@ -703,6 +703,25 @@ bool Settings::loadSavedWifiCredential(uint8_t index, String& ssid, String& pass
+@@ -1,4 +1,7 @@
+ #include "settings.h"
++#ifdef DEMIURG_MARAUDER_OVERRIDE
++  #include <Preferences.h>
++#endif
+ 
+ static JsonObject findSavedWifiSetting(DynamicJsonDocument& json) {
+   JsonArray settings = json["Settings"].as<JsonArray>();
+@@ -703,6 +706,25 @@ bool Settings::loadSavedWifiCredential(uint8_t index, String& ssid, String& pass
    return ssid.length() > 0;
  }
  
@@ -38923,8 +39578,67 @@ index d5f1101..e730555 100644
  WifiCredentialSaveResult Settings::saveWifiCredential(const String& ssid, const String& password, int8_t replace_index) {
    if (ssid.length() == 0 || ssid.length() > 32 || password.length() > 63)
      return WIFI_CREDENTIAL_ERROR;
+@@ -825,3 +847,58 @@ bool Settings::clearGeofence(uint8_t index) {
+   }
+   return writeSettingsDocument(json, this->json_settings_string);
+ }
++
++#ifdef DEMIURG_MARAUDER_OVERRIDE
++static void ensureProfilesLoaded(String& home_out, String& target_out, bool& loaded) {
++  if (loaded) return;
++  loaded = true;
++  Preferences p;
++  if (p.begin("demiurg_prof", true)) {
++    home_out = p.getString("home", "");
++    target_out = p.getString("target", "");
++    p.end();
++  }
++}
++
++String Settings::getHomeWifiSsid() {
++  ensureProfilesLoaded(_cache.HomeSSID, _cache.TargetSSID, _cache.ProfilesLoaded);
++  return _cache.HomeSSID;
++}
++
++void Settings::setHomeWifiSsid(const String& ssid) {
++  ensureProfilesLoaded(_cache.HomeSSID, _cache.TargetSSID, _cache.ProfilesLoaded);
++  _cache.HomeSSID = ssid;
++  Preferences p;
++  if (p.begin("demiurg_prof", false)) {
++    if (ssid.length() > 0) p.putString("home", ssid);
++    else p.remove("home");
++    p.end();
++  }
++}
++
++String Settings::getTargetWifiSsid() {
++  ensureProfilesLoaded(_cache.HomeSSID, _cache.TargetSSID, _cache.ProfilesLoaded);
++  return _cache.TargetSSID;
++}
++
++void Settings::setTargetWifiSsid(const String& ssid) {
++  ensureProfilesLoaded(_cache.HomeSSID, _cache.TargetSSID, _cache.ProfilesLoaded);
++  _cache.TargetSSID = ssid;
++  Preferences p;
++  if (p.begin("demiurg_prof", false)) {
++    if (ssid.length() > 0) p.putString("target", ssid);
++    else p.remove("target");
++    p.end();
++  }
++}
++
++bool Settings::isHomeWifiSsid(const String& ssid) {
++  const String h = getHomeWifiSsid();
++  return h.length() > 0 && ssid.length() > 0 && h == ssid;
++}
++
++bool Settings::isTargetWifiSsid(const String& ssid) {
++  const String t = getTargetWifiSsid();
++  return t.length() > 0 && ssid.length() > 0 && t == ssid;
++}
++#endif
 diff --git a/esp32_marauder/settings.h b/esp32_marauder/settings.h
-index 6b88479..b528384 100644
+index 6b88479..7f7fd74 100644
 --- a/esp32_marauder/settings.h
 +++ b/esp32_marauder/settings.h
 @@ -19,7 +19,11 @@
@@ -38940,11 +39654,33 @@ index 6b88479..b528384 100644
  #define GEOFENCES_KEY_NAME "Geofences"
  #define MAX_GEOFENCES 5
  #define GEOFENCE_NAME_MAX 32
-@@ -83,6 +87,7 @@ class Settings {
+@@ -58,7 +62,12 @@ class Settings {
+       String ClientPW     = "";
+       String wu           = "";
+       String wt           = "";
+-      String wdg_key      = "";
++      String wdg_key      = "";
++      #ifdef DEMIURG_MARAUDER_OVERRIDE
++        String HomeSSID   = "";
++        String TargetSSID = "";
++        bool   ProfilesLoaded = false;
++      #endif
+     } _cache;
+ 
+     void _buildCache();  // parse json_settings_string -> _cache
+@@ -83,6 +92,15 @@ class Settings {
      String getSettingsString();
      uint8_t getSavedWifiCount();
      bool loadSavedWifiCredential(uint8_t index, String& ssid, String& password);
 +    bool findSavedWifiPassword(const String& ssid, String& password_out);
++    #ifdef DEMIURG_MARAUDER_OVERRIDE
++      String getHomeWifiSsid();
++      void   setHomeWifiSsid(const String& ssid);
++      String getTargetWifiSsid();
++      void   setTargetWifiSsid(const String& ssid);
++      bool   isHomeWifiSsid(const String& ssid);
++      bool   isTargetWifiSsid(const String& ssid);
++    #endif
      WifiCredentialSaveResult saveWifiCredential(const String& ssid, const String& password, int8_t replace_index = -1);
      bool removeSavedWifiCredential(uint8_t index);
      bool markSavedWifiSuccessful(uint8_t index);

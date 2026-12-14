@@ -10,6 +10,7 @@ import http.server
 import json
 import mimetypes
 import queue
+import re
 import socketserver
 import threading
 import time
@@ -319,7 +320,6 @@ class DeviceFsClient:
                 return {"ok": False, "code": root_res.get("code", "LIST_FAILED"), "clock": clock, "days": []}
 
             day_dirs = [e for e in root_res.get("entries", []) if e.get("dir")]
-            day_dirs.sort(key=lambda e: (e.get("name") == "unsynced", str(e.get("name", ""))), reverse=False)
             # Put real dates descending, unsynced at the bottom
             real_days = sorted([e for e in day_dirs if e.get("name") != "unsynced"], key=lambda e: str(e.get("name", "")), reverse=True)
             unsynced_days = [e for e in day_dirs if e.get("name") == "unsynced"]
@@ -344,10 +344,17 @@ class DeviceFsClient:
                     slist = self._call_fs(f"fs list {spath}", "list", timeout=8.0)
                     files = slist.get("entries", []) if slist.get("ok") else []
 
-                    # Parse time & kind from folder name e.g. 14-32-08_probe
-                    parts = sname.split("_", 1)
-                    time_str = parts[0].replace("-", ":") if len(parts) >= 1 else ""
-                    kind_slug = parts[1] if len(parts) == 2 else sname
+                    # Parse time & kind from folder name:
+                    #   synced:   14-32-08_probe
+                    #   unsynced: b0001_00-12-34_probe
+                    m_unsync = re.match(r"^(b\d+)_(\d{2}-\d{2}-\d{2})_(.+)$", sname)
+                    if m_unsync:
+                        time_str = f"{m_unsync.group(1)} +{m_unsync.group(2).replace('-', ':')}"
+                        kind_slug = m_unsync.group(3)
+                    else:
+                        parts = sname.split("_", 1)
+                        time_str = parts[0].replace("-", ":") if len(parts) >= 1 else ""
+                        kind_slug = parts[1] if len(parts) == 2 else sname
                     report_obj: Optional[dict[str, Any]] = None
 
                     for f in files:
@@ -634,6 +641,7 @@ def serial_worker(state: BridgeState, mock: bool = False) -> None:
             state.connected = True
             state.serial_error = ""
             state.port = target_port
+            state.fs_client._report_cache.clear()
             state.push_event(state.status_snapshot())
             on_line(f"[BRIDGE] Connected to {target_port} @ {state.baud} baud")
 
@@ -892,7 +900,7 @@ async def run_ws_server(state: BridgeState, host: str, ws_port: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Demiurg Bridge (Serial -> Disk + localhost UI)")
     parser.add_argument("--port", default="auto", help="Serial port or 'auto' (default: auto)")
-    parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate (default: 115200)")
+    parser.add_argument("--baud", type=int, default=921600, help="Serial baud rate (default: 921600)")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--http-port", type=int, default=8080, help="HTTP port (default: 8080)")
     parser.add_argument("--ws-port", type=int, default=8081, help="WebSocket port (default: 8081)")

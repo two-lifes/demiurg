@@ -1,7 +1,7 @@
 @echo off
 setlocal
 set "PORT=auto"
-set "BAUD=115200"
+set "BAUD=921600"
 set "PY=%LOCALAPPDATA%\Demiurg\esp32-tools\venv\Scripts\python.exe"
 
 if not exist "%PY%" (

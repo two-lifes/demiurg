@@ -496,7 +496,13 @@
         if (!filtered.length) continue;
         const hdr = document.createElement('div');
         hdr.className = 'tl-day-hdr';
-        hdr.innerHTML = `<span>${day.label}</span><span style="color:var(--muted);">${filtered.length}</span>`;
+        const hdrLbl = document.createElement('span');
+        hdrLbl.textContent = day.label;
+        const hdrCnt = document.createElement('span');
+        hdrCnt.style.color = 'var(--muted)';
+        hdrCnt.textContent = String(filtered.length);
+        hdr.appendChild(hdrLbl);
+        hdr.appendChild(hdrCnt);
         listEl.appendChild(hdr);
 
         for (const s of filtered) {
@@ -508,7 +514,18 @@
           top.className = 'tl-card-top';
           const left = document.createElement('div');
           const dur = s.report && typeof s.report.duration_s === 'number' ? ` · ${s.report.duration_s}s` : '';
-          left.innerHTML = `<span class="badge ${kindBadgeClass(s.category)}">${s.kind.toUpperCase()}</span><span style="color:#e6edf3;">${s.time}</span><span style="color:var(--muted);">${dur} · ${fmtBytes(s.total_bytes || 0)}</span>`;
+          const badge = document.createElement('span');
+          badge.className = `badge ${kindBadgeClass(s.category)}`;
+          badge.textContent = String(s.kind || '').toUpperCase();
+          const tSpan = document.createElement('span');
+          tSpan.style.color = '#e6edf3';
+          tSpan.textContent = String(s.time || '');
+          const mSpan = document.createElement('span');
+          mSpan.style.color = 'var(--muted)';
+          mSpan.textContent = `${dur} · ${fmtBytes(s.total_bytes || 0)}`;
+          left.appendChild(badge);
+          left.appendChild(tSpan);
+          left.appendChild(mSpan);
 
           const btns = document.createElement('div');
           btns.className = 'row-btns';

@@ -9,7 +9,7 @@
 | `TFT_SCLK` | 8 | Общая шина SPI2 |
 | `TFT_MOSI` | 7 | Общая шина SPI2 |
 | `TFT_MISO` | 10 | `T_DO` + CC1101 MISO (TFT SDO свободен) |
-| `TFT_CS` / `DC` / `RST` | 2 / 9 / 1 | ST7789 (`ST7789_2_DRIVER`), 240×320, BGR, без инверсии (`MADCTL=0x08`) |
+| `TFT_CS` / `DC` / `RST` | 2 / 9 / 1 | ST7789 (`ST7789_2_DRIVER`), 240×320, RGB, без инверсии (`MADCTL=0x00`) |
 | `TFT_BL` | −1 | Подсветка запитана от `3V3` напрямую |
 | `TOUCH_CS` | 3 | Резистивный тач, 500 кГц SPI |
 | `CC1101_CS_PIN` | 25 | Удерживается в `HIGH` при старте (MISO в Hi-Z) |
@@ -37,7 +37,7 @@ powershell -ExecutionPolicy Bypass -File .\build-and-flash.ps1 -Port COM5
 
 ## Калибровка тачскрина
 
-После первого запуска откройте `http://localhost:8080` (через `tools/demiurg-bridge/Start-Demiurg-Bridge.bat`) или Serial-монитор (`115200` бод) и отправьте команду:
+После первого запуска откройте `http://localhost:8080` (через `tools/demiurg-bridge/Start-Demiurg-Bridge.bat`) или Serial-монитор (`921600` бод) и отправьте команду:
 
 ```text
 calibrate

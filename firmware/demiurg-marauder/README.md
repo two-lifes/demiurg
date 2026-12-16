@@ -19,10 +19,14 @@
 
 ### Ubuntu / Linux
 ```bash
-sudo apt update && sudo apt install -y git curl tar unzip python3 python3-venv
+# Системные пакеты (nodejs и npm нужны только для Demiurg Studio):
+sudo apt update && sudo apt install -y git curl tar unzip python3 python3-venv nodejs npm
+# Доступ к /dev/ttyUSB0 и /dev/ttyACM0 без sudo (один раз, затем перелогиниться):
+sudo usermod -aG dialout "$USER"
+
+# Установка тулчейна и применение патча:
 ./tools/scripts/bootstrap-ubuntu.sh
 ```
-*(Если нужен доступ к `/dev/ttyUSB0` без `sudo`, добавьте пользователя в группу `dialout`: `sudo usermod -aG dialout "$USER"` и перелогиньтесь.)*
 
 Отдельно обновить только среду `marauder-tools` (`~/.local/share/demiurg/marauder-tools`):
 ```bash
@@ -60,7 +64,7 @@ powershell -ExecutionPolicy Bypass -File .\build-and-flash.ps1 -Port COM5
 
 ## Калибровка тачскрина
 
-После первого запуска откройте `http://localhost:8080` (через `tools/demiurg-bridge/Start-Demiurg-Bridge.bat`) или Serial-монитор (`921600` бод) и отправьте команду:
+После первого запуска откройте `http://127.0.0.1:8080` (через `./tools/demiurg-bridge/start-bridge.sh` на Ubuntu или `tools\demiurg-bridge\Start-Demiurg-Bridge.bat` на Windows) либо Serial-монитор (`921600` бод) и отправьте команду:
 
 ```text
 calibrate

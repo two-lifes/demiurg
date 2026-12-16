@@ -1,7 +1,7 @@
 # Demiurg Bridge (`localhost:8080`)
 
 Локальный Python-мост для прошивки `DEMIURG_MARAUDER` (без SD-карты):
-- принимает потоковые бинарные фреймы `[BUF/FILE]` / `[BUF/BEGIN]...[BUF/CLOSE]` / `[BUF/EOF]` с USB-UART (`COM5`, `921600` бод) и в реальном времени записывает `.pcap`, `.log` и `.gpx` в папку `captures/`;
+- принимает потоковые бинарные фреймы `[BUF/FILE]` / `[BUF/BEGIN]...[BUF/CLOSE]` / `[BUF/EOF]` с USB-UART (`/dev/ttyUSB0` или `/dev/ttyACM0` на Ubuntu, `COM5` на Windows; `921600` бод) и в реальном времени записывает `.pcap`, `.log` и `.gpx` в папку `captures/`;
 - поднимает веб-дашборд на `http://127.0.0.1:8080` для живой консоли, отправки CLI-команд Marauder и скачивания сохранённых файлов.
 
 ## Запуск

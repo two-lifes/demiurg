@@ -17,7 +17,13 @@
 
 ## Настройка среды сборки (однократно)
 
-Среда разворачивается изолированно в `%LOCALAPPDATA%\Demiurg\marauder-tools` (ядро `esp32:esp32@3.3.4` + библиотеки из CI Marauder) и не затрагивает существующий `%LOCALAPPDATA%\Demiurg\esp32-tools` (`esp32@4.0.0`), используемый для `demiurg-diagnostics`.
+На новом ПК выполните полный bootstrap из корня репозитория (установит `esp32-tools`, клонирует `ESP32Marauder` на коммите `d693a13`, применит `demiurg-marauder.patch`, настроит `marauder-tools` и зависимости Studio):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\scripts\bootstrap-pc.ps1
+```
+
+Если `esp32-tools` и `add_repos\ESP32Marauder` уже развёрнуты, можно отдельно обновить только среду `marauder-tools` (`%LOCALAPPDATA%\Demiurg\marauder-tools`, ядро `esp32:esp32@3.3.4` + библиотеки из CI Marauder; не затрагивает `%LOCALAPPDATA%\Demiurg\esp32-tools`, используемый для `demiurg-diagnostics`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup-toolchain.ps1

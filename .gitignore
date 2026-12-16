@@ -1,10 +1,33 @@
+# External repos & local working assets
 /add_repos/
-/firmware/*/backup/
+/anims/
+/firmware/**/backup/
 /tools/demiurg-bridge/captures/
+
+# Node / Vite / TypeScript (demiurg-studio)
+node_modules/
+dist/
+.vite/
+coverage/
+*.tsbuildinfo
+
+# Python
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Firmware builds, logs & capture dumps
 *.bin
+*.elf
 *.log
 *.pcap
 *.gpx
+
+# Environment & OS files
 .env
 .env.*
+.DS_Store
+Thumbs.db
+desktop.ini

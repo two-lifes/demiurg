@@ -64,7 +64,7 @@ if (-not (Test-Path (Join-Path $coreTarget 'platform.txt'))) {
 
 # 2. Extract ONLY esp32c5 from esp32-3.3.4-libs.zip (already cached from download)
 $libsZip = Join-Path $pkgDlDir 'esp32-3.3.4-libs.zip'
-$libsUrl = 'https://github.com/espressif/esp32-arduino-lib-builder/releases/download/idf-release_v5.5/esp32-3.3.4-libs.zip'
+$libsUrl = 'https://github.com/espressif/arduino-esp32/releases/download/3.3.4/esp32-3.3.4-libs.zip'
 if (-not (Test-Path (Join-Path $libsTarget 'esp32c5\flags\cpp_flags'))) {
   if (-not (Test-Path $libsZip) -or (Get-Item $libsZip).Length -lt 449000000) {
     Write-Host '==> Downloading esp32-3.3.4-libs.zip...'

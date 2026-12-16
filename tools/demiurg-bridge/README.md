@@ -6,10 +6,18 @@
 
 ## Запуск
 
+### Ubuntu / Linux
+```bash
+./tools/demiurg-bridge/start-bridge.sh
+# или с явным портом:
+./tools/demiurg-bridge/start-bridge.sh --port /dev/ttyUSB0
+```
+
+### Windows
 Двойной щелчок по [Start-Demiurg-Bridge.bat](Start-Demiurg-Bridge.bat) или из PowerShell:
 
 ```powershell
 & "$env:LOCALAPPDATA\Demiurg\esp32-tools\venv\Scripts\python.exe" .\bridge.py --port COM5 --baud 921600
 ```
 
-Если Windows назначила другой COM-порт, замените `COM5` в параметре `--port` (или в `Start-Demiurg-Bridge.bat`).
+Если система назначила другой последовательный порт, укажите его в параметре `--port` (или оставьте `--port auto`).

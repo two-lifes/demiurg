@@ -17,27 +17,44 @@
 
 ## Настройка среды сборки (однократно)
 
-На новом ПК выполните полный bootstrap из корня репозитория (установит `esp32-tools`, клонирует `ESP32Marauder` на коммите `d693a13`, применит `demiurg-marauder.patch`, настроит `marauder-tools` и зависимости Studio):
+### Ubuntu / Linux
+```bash
+sudo apt update && sudo apt install -y git curl tar unzip python3 python3-venv
+./tools/scripts/bootstrap-ubuntu.sh
+```
+*(Если нужен доступ к `/dev/ttyUSB0` без `sudo`, добавьте пользователя в группу `dialout`: `sudo usermod -aG dialout "$USER"` и перелогиньтесь.)*
 
+Отдельно обновить только среду `marauder-tools` (`~/.local/share/demiurg/marauder-tools`):
+```bash
+./firmware/demiurg-marauder/setup-toolchain.sh
+```
+
+### Windows (PowerShell)
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\scripts\bootstrap-pc.ps1
 ```
-
-Если `esp32-tools` и `add_repos\ESP32Marauder` уже развёрнуты, можно отдельно обновить только среду `marauder-tools` (`%LOCALAPPDATA%\Demiurg\marauder-tools`, ядро `esp32:esp32@3.3.4` + библиотеки из CI Marauder; не затрагивает `%LOCALAPPDATA%\Demiurg\esp32-tools`, используемый для `demiurg-diagnostics`):
-
+Отдельно обновить только `marauder-tools` (`%LOCALAPPDATA%\Demiurg\marauder-tools`):
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup-toolchain.ps1
 ```
 
 ## Сборка и прошивка
 
-Только компиляция:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\build-and-flash.ps1 -CompileOnly
+### Ubuntu / Linux
+```bash
+# Только компиляция:
+./firmware/demiurg-marauder/build-and-flash.sh --compile-only
+
+# Компиляция и прошивка (порт определится автоматически или задайте --port):
+./firmware/demiurg-marauder/build-and-flash.sh --port /dev/ttyUSB0
 ```
 
-Компиляция и прошивка на `COM5`:
+### Windows (PowerShell)
 ```powershell
+# Только компиляция:
+powershell -ExecutionPolicy Bypass -File .\build-and-flash.ps1 -CompileOnly
+
+# Компиляция и прошивка на COM5:
 powershell -ExecutionPolicy Bypass -File .\build-and-flash.ps1 -Port COM5
 ```
 

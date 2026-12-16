@@ -126,4 +126,17 @@ echo "==> Flashing DEMIURG_MARAUDER to $PORT at $BAUD baud..."
   0xe000  "$BOOT_APP0" \
   0x10000 "$APP_BIN"
 
+# Native USB-Serial/JTAG (/dev/ttyACM*) on ESP32-C5 can stay held after esptool
+# hard-reset; pulse RTS cleanly so the board always boots immediately.
+if [[ "$PORT" == /dev/ttyACM* ]] && [[ -x "$BASE_TOOLS/venv/bin/python" ]]; then
+  "$BASE_TOOLS/venv/bin/python" - "$PORT" <<'PY' || true
+import sys, time, serial
+with serial.Serial(sys.argv[1], 115200, timeout=0.1) as s:
+    s.dtr = False
+    s.rts = True
+    time.sleep(0.06)
+    s.rts = False
+PY
+fi
+
 echo "==> Flashing complete!"

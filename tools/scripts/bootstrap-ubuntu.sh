@@ -236,6 +236,8 @@ echo "    Ensuring Python packages (esptool, pyserial, websockets)..."
 "$VENV_PYTHON" -m pip install --upgrade --quiet esptool pyserial websockets
 if [[ ! -x "$VENV_DIR/bin/esptool" ]] && [[ -x "$VENV_DIR/bin/esptool.py" ]]; then
   ln -sf "$VENV_DIR/bin/esptool.py" "$VENV_DIR/bin/esptool"
+elif [[ ! -x "$VENV_DIR/bin/esptool.py" ]] && [[ -x "$VENV_DIR/bin/esptool" ]]; then
+  ln -sf "$VENV_DIR/bin/esptool" "$VENV_DIR/bin/esptool.py"
 fi
 
 # ------------------------------------------------------------------------------
@@ -263,8 +265,8 @@ if [[ "$FRESH_CLONE" -eq 1 ]] || [[ "$FORCE_REAPPLY_PATCH" -eq 1 ]]; then
   git -C "$MARAUDER_REPO" checkout -B demiurg "$MARAUDER_BASE"
 
   echo "    Applying firmware/demiurg-marauder/demiurg-marauder.patch ..."
-  git -C "$MARAUDER_REPO" apply --check "$PATCH_FILE"
-  git -C "$MARAUDER_REPO" apply "$PATCH_FILE"
+  git -C "$MARAUDER_REPO" apply --check --ignore-space-change "$PATCH_FILE"
+  git -C "$MARAUDER_REPO" apply --ignore-space-change "$PATCH_FILE"
   echo "    Patch applied cleanly."
 else
   echo "    add_repos/ESP32Marauder already exists (pass --force-reapply-patch to reset and re-apply)."

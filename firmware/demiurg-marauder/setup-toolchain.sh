@@ -69,7 +69,7 @@ fi
 
 # 2. Extract ONLY esp32c5 from esp32-3.3.4-libs.zip
 LIBS_ZIP="$PKG_DL_DIR/esp32-3.3.4-libs.zip"
-LIBS_URL="https://github.com/espressif/esp32-arduino-lib-builder/releases/download/idf-release_v5.5/esp32-3.3.4-libs.zip"
+LIBS_URL="https://github.com/espressif/arduino-esp32/releases/download/3.3.4/esp32-3.3.4-libs.zip"
 if [[ ! -f "$LIBS_TARGET/esp32c5/flags/cpp_flags" ]]; then
   if [[ ! -f "$LIBS_ZIP" ]] || [[ "$(stat -c%s "$LIBS_ZIP")" -lt 449000000 ]]; then
     echo "==> Downloading esp32-3.3.4-libs.zip (~450 MB)..."

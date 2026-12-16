@@ -25,7 +25,8 @@ venv/
 *.pcap
 *.gpx
 
-# Environment & OS files
+# Environment, private local docs & OS files
+*.local.md
 .env
 .env.*
 .DS_Store

@@ -1,12 +1,14 @@
 # External repos & local working assets
 /add_repos/
 /anims/
+/docs-site/
 /firmware/**/backup/
 /tools/demiurg-bridge/captures/
 
-# Node / Vite / TypeScript (demiurg-studio)
+# Node / Vite / TypeScript (demiurg-studio & docs-site)
 node_modules/
 dist/
+.blume/
 .vite/
 coverage/
 *.tsbuildinfo

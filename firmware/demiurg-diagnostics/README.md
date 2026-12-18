@@ -1,6 +1,18 @@
 # Demiurg Diagnostics · ESP32-C5
 
-Запустите **Diagnostics-Monitor.bat** для просмотра статуса через UART на COM5, 115200 бод. Монитор использует локальный Python проекта и не перепрошивает плату. Выход — Ctrl+] в английской раскладке. Для автономной работы монитор не нужен.
+После [первичной настройки](../../README.md#быстрый-старт) запустите [diag.py](../../diag.py) из корня репозитория.
+
+| Linux | Windows (PowerShell) |
+|---|---|
+| `python3 diag.py` | `python diag.py` или `py -3 diag.py` |
+
+1. **Собрать и прошить** (`flash`). Сохраните нужные данные. Подключите плату через USB-C UART, остановите Bridge и закройте мониторы порта. Проверьте выбранный порт и введите `y`. Запись заменит текущую прошивку.
+2. **Только собрать** (`build`). Работает без платы. Скрипт покажет папку с результатом.
+3. **Монитор UART** (`monitor`). Скорость 115200 бод. Для выхода нажмите `Ctrl+]` в английской раскладке.
+
+Для запуска без меню добавьте название действия, например `python3 diag.py build` или `python diag.py build`. При первой сборке нужен интернет.
+
+## Проверка модулей
 
 При первом запуске нажимайте **белый** крестик по очереди, каждый раз отпуская экран. Начните сверху слева и двигайтесь по часовой стрелке. При ошибке последовательность повторится. CAL SAVED означает запись в NVS, RAM ONLY — калибровка действует до перезагрузки. Повторить можно через TOUCH → CAL.
 
@@ -18,14 +30,4 @@
 
 Текущая разводка остаётся прежней. SPI SCK/MISO/MOSI — GPIO8/10/7. TFT CS/DC/RESET — GPIO2/9/1, SDO дисплея свободен. Touch CS/IRQ — GPIO3/0, T_DO на MISO. CC1101 CSN — GPIO25. GPS TX на GPIO4, 9600 бод, GPS RX свободен.
 
-Из этой папки в PowerShell с установленными инструментами проекта
-
-```powershell
-$tools=Join-Path $env:LOCALAPPDATA 'Demiurg/esp32-tools'
-$base="$tools\data\packages\esp32"
-$board='esp32:esp32:esp32c5:CDCOnBoot=default,FlashMode=dio,FlashFreq=40,FlashSize=4M,PSRAM=disabled'
-& "$tools\arduino-cli.exe" compile --config-file "$tools\arduino-cli.yaml" --fqbn $board --build-property "runtime.tools.esptool_py.path=$tools\venv\Scripts" --build-property "runtime.tools.esp-rv32.path=$base\tools\esp-rv32\2512" --build-property "runtime.tools.esp32c5-libs.path=$base\tools\esp32c5-libs\4.0.0" --build-path "$tools\build\demiurg-diagnostics" --jobs 4 .
-if($LASTEXITCODE){throw 'compile failed'}
-```
-
-Сборка создаёт бинарный файл в локальной папке инструментов. Профиль 4M сохранён для совместимости с разметкой прежних тестов.
+Профиль Diagnostics использует разметку 4 МБ для совместимости с тестовыми скетчами. На плате установлено 32 МБ Flash.

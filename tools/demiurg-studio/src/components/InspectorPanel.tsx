@@ -158,6 +158,28 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       </div>
 
       <div className="inspector-scroll">
+        {project.template && (
+          <div className="section-card">
+            <SegmentedControl<'original' | 'ascii'>
+              label="Horse Attack"
+              value={project.template.mode}
+              options={[
+                { value: 'original', label: 'Кадры из .h' },
+                { value: 'ascii', label: 'Живой ASCII' },
+              ]}
+              onChange={(mode) => onUpdateProject((prev) =>
+                prev.template && prev.template.mode !== mode
+                  ? { ...prev, template: { ...prev.template, mode } }
+                  : prev
+              )}
+            />
+            <span className="section-card-hint">
+              {project.template.mode === 'original'
+                ? 'Символы уже отрисованы. Изменение стиля включит «Живой ASCII».'
+                : 'Стиль подобран по изображению. Чтобы вернуть исходные пиксели, выберите «Кадры из .h».'}
+            </span>
+          </div>
+        )}
         {activeTab === 'ascii' && (
           <>
             <div className="section-card">
@@ -644,8 +666,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 value={project.timing.durationSec}
                 min={0.5}
                 max={4.0}
-                step={0.1}
-                displayValue={`${project.timing.durationSec.toFixed(1)} с (${getTotalFrames(project.timing)} к.)`}
+                step={project.template ? 0.025 : 0.1}
+                displayValue={`${project.timing.durationSec} с (${getTotalFrames(project.timing)} к.)`}
                 onChange={(durationSec) => patchTiming({ durationSec })}
               />
             </div>

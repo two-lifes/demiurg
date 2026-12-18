@@ -1,6 +1,7 @@
 import React, { useRef } from 'react';
 import { FolderOpen, ImagePlus, Save, Skull } from 'lucide-react';
 import { STUDIO_PRESETS, type StudioPreset } from '../engine/presets';
+import { horseGif } from '../engine/horseTemplate';
 import type { SourceMedia } from '../engine/types';
 
 interface LeftSidebarProps {
@@ -8,6 +9,8 @@ interface LeftSidebarProps {
   activePresetId: string | null;
   onLoadMediaFile: (file: File) => void;
   onUseDemoSkull: () => void;
+  onOpenHorse: () => void;
+  horseActive: boolean;
   onApplyPreset: (preset: StudioPreset) => void;
   onSaveProjectJson: () => void;
   onLoadProjectJson: (file: File) => void;
@@ -18,6 +21,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   activePresetId,
   onLoadMediaFile,
   onUseDemoSkull,
+  onOpenHorse,
+  horseActive,
   onApplyPreset,
   onSaveProjectJson,
   onLoadProjectJson,
@@ -102,6 +107,22 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               {media.frames.length > 1 ? `${media.frames.length} кадров` : 'статика (alpha)'}
             </span>
           </div>
+        </div>
+
+        <div>
+          <div className="rail-section-title">Шаблоны</div>
+          <button
+            type="button"
+            className={`preset-item horse-template ${horseActive ? 'active' : ''}`}
+            onClick={onOpenHorse}
+            title="Открыть исходные кадры Horse Attack из DemiurgAttackAnim.h"
+          >
+            <img src={horseGif} alt="" />
+            <span>
+              <span className="preset-item-name">Horse Attack</span>
+              <span className="preset-item-sub">15 кадров · 8 FPS</span>
+            </span>
+          </button>
         </div>
 
         <div>

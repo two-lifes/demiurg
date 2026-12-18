@@ -4,6 +4,7 @@ import {
   analyzeGrid,
   drawAsciiFrameToCanvas,
   evaluateAsciiFrame,
+  getOriginalFrame,
   getSourceFrameForIndex,
   sampleSourceToCanvas,
 } from '../engine/asciiEngine';
@@ -37,6 +38,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   const [showShimmerMask, setShowShimmerMask] = useState<boolean>(false);
   const [showGrid, setShowGrid] = useState<boolean>(false);
   const [dragOver, setDragOver] = useState<boolean>(false);
+  const original = project.template?.mode === 'original';
 
   const dragPanRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
 
@@ -52,6 +54,11 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     if (!asciiCanvas) return;
     const ctx = asciiCanvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
+
+    if (original) {
+      ctx.putImageData(getOriginalFrame(media, project, frameIdx), 0, 0);
+      return;
+    }
 
     const total = getTotalFrames(project.timing);
     const srcFrame = getSourceFrameForIndex(media, frameIdx, total);
@@ -110,7 +117,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         }
       }
     }
-  }, [media, project, frameIdx, showShimmerMask, showGrid, splitCompare]);
+  }, [media, project, frameIdx, showShimmerMask, showGrid, splitCompare, original, showBezel]);
 
   const W = project.canvas.width;
   const H = project.canvas.height;
@@ -182,7 +189,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         style={{ width: displayW, height: displayH }}
       />
 
-      {splitCompare && (
+      {!original && splitCompare && (
         <>
           <div className="split-original-layer" style={{ width: `${splitPos}%` }}>
             <canvas
@@ -391,41 +398,45 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            className={`btn-pill ${showShimmerMask ? 'active' : ''}`}
-            style={{ height: 25, fontSize: 11.5 }}
-            onClick={() => setShowShimmerMask((v) => !v)}
-            title="Подсветить синим ячейки, попадающие под мерцание теней"
-          >
-            <Eye size={12.5} />
-            <span>Маска теней</span>
-          </button>
+          {!original && (
+            <>
+              <button
+                type="button"
+                className={`btn-pill ${showShimmerMask ? 'active' : ''}`}
+                style={{ height: 25, fontSize: 11.5 }}
+                onClick={() => setShowShimmerMask((v) => !v)}
+                title="Подсветить синим ячейки, попадающие под мерцание теней"
+              >
+                <Eye size={12.5} />
+                <span>Маска теней</span>
+              </button>
 
-          <button
-            type="button"
-            className={`btn-pill ${splitCompare ? 'active' : ''}`}
-            style={{ height: 25, fontSize: 11.5 }}
-            onClick={() => setSplitCompare((v) => !v)}
-            title="Сравнить оригинал и ASCII"
-          >
-            <SplitSquareHorizontal size={12.5} />
-            <span>Сравнить</span>
-          </button>
+              <button
+                type="button"
+                className={`btn-pill ${splitCompare ? 'active' : ''}`}
+                style={{ height: 25, fontSize: 11.5 }}
+                onClick={() => setSplitCompare((v) => !v)}
+                title="Сравнить оригинал и ASCII"
+              >
+                <SplitSquareHorizontal size={12.5} />
+                <span>Сравнить</span>
+              </button>
 
-          <button
-            type="button"
-            className={`btn-icon ${showGrid ? 'active' : ''}`}
-            style={{ width: 25, height: 25 }}
-            onClick={() => setShowGrid((v) => !v)}
-            title="Показать сетку символов"
-          >
-            <Grid3x3 size={13} />
-          </button>
+              <button
+                type="button"
+                className={`btn-icon ${showGrid ? 'active' : ''}`}
+                style={{ width: 25, height: 25 }}
+                onClick={() => setShowGrid((v) => !v)}
+                title="Показать сетку символов"
+              >
+                <Grid3x3 size={13} />
+              </button>
+            </>
+          )}
         </div>
       </div>
 
-      {splitCompare && (
+      {!original && splitCompare && (
         <div
           style={{
             padding: '6px 18px',

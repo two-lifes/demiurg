@@ -61,7 +61,7 @@ export const TransportDock: React.FC<TransportDockProps> = ({
               textAlign: 'right',
             }}
           >
-            {project.timing.durationSec.toFixed(1)}s
+            {project.timing.durationSec}s
           </span>
         </div>
 

@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createDemoSkullMedia, loadMediaFile } from './engine/mediaLoader';
-import { createDefaultProject, type StudioPreset } from './engine/presets';
+import { createDefaultProject, HORSE_TEMPLATE, type StudioPreset } from './engine/presets';
+import { editTemplate, HORSE_FLASH_BYTES, loadHorseMedia } from './engine/horseTemplate';
 import {
   analyzeGrid,
   computeTelemetry,
+  usesUnmodifiedPixels,
   sampleSourceToCanvas,
 } from './engine/asciiEngine';
 import {
@@ -24,9 +26,19 @@ import { InspectorPanel, type InspectorTabId } from './components/InspectorPanel
 const MAX_HISTORY = 60;
 
 export const App: React.FC = () => {
-  const [media, setMedia] = useState<SourceMedia>(() => createDemoSkullMedia(240, 240));
-  const [project, setProject] = useState<StudioProject>(() => createDefaultProject());
-  const [activePresetId, setActivePresetId] = useState<string | null>('skull_shadow_shimmer');
+  const [userMedia, setUserMedia] = useState<SourceMedia>(() => createDemoSkullMedia(240, 240));
+  const [project, setProject] = useState<StudioProject>(() =>
+    new URLSearchParams(window.location.search).get('template') === 'horse_attack'
+      ? HORSE_TEMPLATE
+      : createDefaultProject()
+  );
+  const [activePresetId, setActivePresetId] = useState<string | null>(
+    project.template ? null : 'skull_shadow_shimmer'
+  );
+  const media = useMemo(
+    () => project.template ? loadHorseMedia(project.template.mode) : userMedia,
+    [project.template, userMedia]
+  );
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>('animate');
   const [playing, setPlaying] = useState<boolean>(true);
@@ -121,17 +133,23 @@ export const App: React.FC = () => {
   const telemetry = useMemo(() => {
     const rgba = sampleSourceToCanvas(media.frames[0], project);
     const grid = analyzeGrid(rgba, project);
-    return computeTelemetry(grid, project);
+    const stats = computeTelemetry(grid, project, media.frames.length);
+    if (project.template?.mode === 'original' && stats.totalFrames === media.frames.length &&
+        usesUnmodifiedPixels(media, project)) {
+      stats.estimatedFlashBytes = HORSE_FLASH_BYTES;
+    }
+    return stats;
   }, [media, project]);
 
   const handleLoadMedia = async (file: File) => {
     try {
       const loaded = await loadMediaFile(file);
-      setMedia(loaded);
+      setUserMedia(loaded);
       setFrameIdx(0);
       const cleanBase = file.name.replace(/\.[^.]+$/, '');
       updateProject((prev) => ({
         ...prev,
+        template: undefined,
         name: cleanBase.slice(0, 40) || prev.name,
         animationId: sanitizeAnimationId(cleanBase),
         spatial: { ...prev.spatial, offsetX: 0, offsetY: 0, zoom: 1.0 },
@@ -143,7 +161,13 @@ export const App: React.FC = () => {
 
   const handleApplyPreset = (preset: StudioPreset) => {
     setActivePresetId(preset.id);
-    updateProject((prev) => preset.apply(prev));
+    updateProject((prev) => preset.apply(editTemplate(prev)));
+  };
+
+  const openProject = (next: StudioProject) => {
+    setActivePresetId(null);
+    setFrameIdx(0);
+    updateProject(() => next);
   };
 
   const handleSelectCanvasPreset = (preset: CanvasPresetId) => {
@@ -167,9 +191,11 @@ export const App: React.FC = () => {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as StudioProject;
-      if (parsed && parsed.version === 2 && parsed.ascii && parsed.shimmer && parsed.swap) {
-        setActivePresetId(null);
-        updateProject(() => parsed);
+      const template = parsed?.template;
+      const supportedSource = !template ||
+        (template.id === 'horse_attack' && ['original', 'ascii'].includes(template.mode));
+      if (parsed?.version === 2 && parsed.ascii && parsed.shimmer && parsed.swap && supportedSource) {
+        openProject(parsed);
       } else {
         window.alert('Неподдерживаемый формат файла проекта (.dproj.json)');
       }
@@ -209,9 +235,12 @@ export const App: React.FC = () => {
           activePresetId={activePresetId}
           onLoadMediaFile={handleLoadMedia}
           onUseDemoSkull={() => {
-            setMedia(createDemoSkullMedia(240, 240));
+            setUserMedia(createDemoSkullMedia(240, 240));
+            if (project.template) openProject(createDefaultProject());
             setFrameIdx(0);
           }}
+          onOpenHorse={() => openProject(HORSE_TEMPLATE)}
+          horseActive={!!project.template}
           onApplyPreset={handleApplyPreset}
           onSaveProjectJson={handleSaveProjectJson}
           onLoadProjectJson={handleLoadProjectJson}
@@ -252,7 +281,7 @@ export const App: React.FC = () => {
             }
             onRerollSeed={() =>
               updateProject((prev) => ({
-                ...prev,
+                ...editTemplate(prev),
                 timing: { ...prev.timing, seed: Math.floor(Math.random() * 9999) + 1 },
               }))
             }
@@ -267,7 +296,12 @@ export const App: React.FC = () => {
           telemetry={telemetry}
           onUpdateProject={(updater) => {
             setActivePresetId(null);
-            updateProject(updater);
+            updateProject((prev) => {
+              const next = updater(prev);
+              const changedStyle = next.ascii !== prev.ascii || next.colorFx !== prev.colorFx ||
+                next.shimmer !== prev.shimmer || next.swap !== prev.swap;
+              return changedStyle ? editTemplate(next) : next;
+            });
           }}
         />
       </div>

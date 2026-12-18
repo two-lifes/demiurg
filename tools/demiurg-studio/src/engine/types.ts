@@ -109,6 +109,7 @@ export interface StudioProject {
   name: string;
   animationId: string;
   cppNamespace: string;
+  template?: { id: 'horse_attack'; mode: 'original' | 'ascii' };
   canvas: CanvasSettings;
   timing: TimingSettings;
   spatial: SpatialSettings;

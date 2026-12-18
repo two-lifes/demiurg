@@ -1,0 +1,88 @@
+{
+  "version": 2,
+  "name": "Horse Attack",
+  "animationId": "horse_attack",
+  "cppNamespace": "demiurg_attack_anim",
+  "canvas": {
+    "preset": "demiurg_attack",
+    "width": 240,
+    "height": 245
+  },
+  "timing": {
+    "fps": 8,
+    "durationSec": 1.875,
+    "seamlessLoop": true,
+    "seed": 42
+  },
+  "spatial": {
+    "fit": "contain",
+    "zoom": 1,
+    "offsetX": 0,
+    "offsetY": 0,
+    "rotation": 0,
+    "flipX": false,
+    "brightness": 1,
+    "contrast": 1,
+    "gamma": 1,
+    "alphaThreshold": 20,
+    "lumaCutoff": 12,
+    "autoCropAlpha": false
+  },
+  "ascii": {
+    "generationMode": "random",
+    "charsetPreset": "standard",
+    "customRamp": "demiurg",
+    "customPool": "A, B, C",
+    "customPoolOrder": "tone_mapped",
+    "font": "pixel5x7",
+    "cellHeight": 7,
+    "cellAspect": 0.62,
+    "letterSpacing": 0,
+    "densityBias": 1,
+    "invertLuma": false,
+    "edgeThreshold": 0.22,
+    "edgeStrength": 0.85,
+    "useDirectionalSlashes": true
+  },
+  "shimmer": {
+    "enabled": false,
+    "target": "non_white",
+    "minLuma": 0.04,
+    "maxLuma": 0.82,
+    "wave": "sine",
+    "strength": 0.68,
+    "cyclesPerLoop": 2,
+    "phaseMode": "per_cell"
+  },
+  "swap": {
+    "enabled": false,
+    "alphabetMode": "shape_neighbors",
+    "strictPool": "A, B, C",
+    "periodFrames": 4,
+    "coverage": 0.35,
+    "target": "non_white",
+    "pattern": "random",
+    "direction": "forward",
+    "bandWidth": 3,
+    "loopSnap": true
+  },
+  "colorFx": {
+    "colorMode": "source",
+    "tintColor": "#e60004",
+    "shadowColor": "#4c8bf5",
+    "highlightColor": "#f5f7ff",
+    "backgroundColor": "#000000",
+    "paletteLimit": 64,
+    "scanlines": true,
+    "scanlineStrength": 0.16,
+    "microJitter": true,
+    "microJitterChance": 0.08,
+    "glitch": false,
+    "glitchStrength": 0.12,
+    "rgbShift": 1
+  },
+  "template": {
+    "id": "horse_attack",
+    "mode": "original"
+  }
+}

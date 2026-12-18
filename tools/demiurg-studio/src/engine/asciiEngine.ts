@@ -756,8 +756,34 @@ export function getSourceFrameForIndex(
   totalFrames: number
 ): ImageData {
   if (media.frames.length <= 1) return media.frames[0];
-  const pos = Math.floor((frameIdx / Math.max(1, totalFrames)) * media.frames.length);
+  const pos = Math.floor((frameIdx * media.frames.length) / Math.max(1, totalFrames));
   return media.frames[Math.min(media.frames.length - 1, Math.max(0, pos))];
+}
+
+export function usesUnmodifiedPixels(media: SourceMedia, project: StudioProject): boolean {
+  const { width, height } = project.canvas;
+  const sp = project.spatial;
+  return (
+    width === media.width && height === media.height && sp.zoom === 1 &&
+    !sp.offsetX && !sp.offsetY && !sp.rotation && !sp.flipX &&
+    sp.brightness === 1 && sp.contrast === 1 && sp.gamma === 1
+  );
+}
+
+// Firmware frames already contain the glyphs and effects. Only reframe them,
+// using the same spatial controls and opaque black margins in preview and export.
+export function getOriginalFrame(
+  media: SourceMedia,
+  project: StudioProject,
+  frameIdx: number
+): ImageData {
+  const src = getSourceFrameForIndex(media, frameIdx, getTotalFrames(project.timing));
+  if (usesUnmodifiedPixels(media, project)) return src;
+  const { width, height } = project.canvas;
+  const frame = new ImageData(width, height);
+  frame.data.set(sampleSourceToCanvas(src, project));
+  for (let i = 3; i < frame.data.length; i += 4) frame.data[i] = 255;
+  return frame;
 }
 
 /**
@@ -765,7 +791,8 @@ export function getSourceFrameForIndex(
  */
 export function computeTelemetry(
   grid: AnalyzedGrid,
-  project: StudioProject
+  project: StudioProject,
+  sourceFrameCount = 1
 ): FrameTelemetry {
   const totalFrames = getTotalFrames(project.timing);
   let activeCells = 0;
@@ -776,19 +803,20 @@ export function computeTelemetry(
     if (c.active) {
       activeCells++;
       if (c.isEdge) edgeCells++;
-      if (isCellInShimmerTarget(c, project)) shimmerCells++;
+      if (project.shimmer.enabled && isCellInShimmerTarget(c, project)) shimmerCells++;
     }
   }
 
   // Estimate RLE565 flash footprint based on active glyph area & scanlines
   const activeRatio = activeCells / Math.max(1, grid.cells.length);
   const pixelArea = project.canvas.width * project.canvas.height * Math.min(1, activeRatio * 1.35);
-  const effectiveUnique =
-    !project.shimmer.enabled && !project.swap.enabled
-      ? 1
-      : project.swap.enabled && !project.shimmer.enabled
-      ? Math.min(totalFrames, Math.max(2, Math.ceil(totalFrames / Math.max(1, project.swap.periodFrames))))
-      : totalFrames;
+  let effectiveUnique = Math.min(totalFrames, sourceFrameCount);
+  if (project.shimmer.enabled || project.colorFx.microJitter || project.colorFx.glitch) {
+    effectiveUnique = totalFrames;
+  } else if (project.swap.enabled) {
+    const steps = Math.ceil(totalFrames / Math.max(1, project.swap.periodFrames));
+    effectiveUnique = Math.min(totalFrames, Math.max(effectiveUnique, 2, steps));
+  }
   // Crisp ASCII glyphs with PackBits-RLE typically average ~0.35-0.44 bytes/active pixel
   const rleFactor = project.colorFx.scanlines ? 0.44 : 0.36;
   const bytesPerUnique = Math.round(pixelArea * rleFactor);

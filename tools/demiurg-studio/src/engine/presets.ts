@@ -1,4 +1,7 @@
 import type { StudioProject } from './types';
+import horseProject from '../../templates/horse_attack.dproj.json';
+
+export const HORSE_TEMPLATE = horseProject as StudioProject;
 
 export interface StudioPreset {
   id: string;
@@ -97,6 +100,20 @@ export function createDefaultProject(): StudioProject {
 
 export const STUDIO_PRESETS: StudioPreset[] = [
   {
+    id: 'horse_style',
+    name: 'Horse · demiurg',
+    subtitle: 'Символы 4×7 · микродрожь',
+    badge: '8 FPS',
+    apply: (p) => ({
+      ...p,
+      ascii: HORSE_TEMPLATE.ascii,
+      timing: HORSE_TEMPLATE.timing,
+      shimmer: HORSE_TEMPLATE.shimmer,
+      swap: HORSE_TEMPLATE.swap,
+      colorFx: HORSE_TEMPLATE.colorFx,
+    }),
+  },
+  {
     id: 'skull_shadow_shimmer',
     name: 'Shadow Shimmer',
     subtitle: 'Контуры / \\ · мерцание теней',
@@ -109,6 +126,7 @@ export const STUDIO_PRESETS: StudioPreset[] = [
         ...p.ascii,
         generationMode: 'shape_fitted',
         charsetPreset: 'standard',
+        customRamp: '',
         cellHeight: 9,
         edgeThreshold: 0.22,
         useDirectionalSlashes: true,
@@ -203,6 +221,7 @@ export const STUDIO_PRESETS: StudioPreset[] = [
         ...p.ascii,
         generationMode: 'random',
         charsetPreset: 'tech',
+        customRamp: '',
         cellHeight: 9,
       },
       shimmer: {
@@ -252,6 +271,7 @@ export const STUDIO_PRESETS: StudioPreset[] = [
         ...p.ascii,
         generationMode: 'shape_fitted',
         charsetPreset: 'minimal',
+        customRamp: '',
         cellHeight: 9,
         edgeThreshold: 0.2,
         useDirectionalSlashes: true,
@@ -302,6 +322,7 @@ export const STUDIO_PRESETS: StudioPreset[] = [
         ...p.ascii,
         generationMode: 'shape_fitted',
         charsetPreset: 'minimal',
+        customRamp: '',
         cellHeight: 8,
         edgeThreshold: 0.16,
         useDirectionalSlashes: true,

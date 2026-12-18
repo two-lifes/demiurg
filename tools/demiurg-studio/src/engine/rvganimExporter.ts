@@ -1,10 +1,10 @@
-import JSZip from 'jszip';
 import pako from 'pako';
 import { GIFEncoder, quantize, applyPalette } from 'gifenc';
 import {
   analyzeGrid,
   drawAsciiFrameToCanvas,
   evaluateAsciiFrame,
+  getOriginalFrame,
   getSourceFrameForIndex,
   sampleSourceToCanvas,
 } from './asciiEngine';
@@ -42,6 +42,13 @@ export function renderAllFrames(
   onProgress?: (current: number, total: number) => void
 ): ImageData[] {
   const total = getTotalFrames(project.timing);
+  if (project.template?.mode === 'original') {
+    return Array.from({ length: total }, (_, i) => {
+      const frame = getOriginalFrame(media, project, i);
+      onProgress?.(i + 1, total);
+      return frame;
+    });
+  }
   const canvas = document.createElement('canvas');
   canvas.width = project.canvas.width;
   canvas.height = project.canvas.height;
@@ -116,6 +123,13 @@ export interface RvganimBuildResult {
   frameCount: number;
 }
 
+function exportPaletteLimit(project: StudioProject, fallback: number): number {
+  // An ASCII palette setting must not requantize the original firmware pixels.
+  if (project.template?.mode === 'original') return 256;
+  const limit = project.colorFx.paletteLimit;
+  return limit > 0 ? Math.min(256, limit) : fallback;
+}
+
 /**
  * Exports a 100% Revenge Animation Schema 1 .rvganim ZIP archive,
  * compatible with Revenge Pi AND tools/convert_boot_anim.py!
@@ -132,11 +146,10 @@ export async function exportRvganimPackage(
   const cleanName = (project.name || 'Demiurg Animation').trim().slice(0, 48) || 'Demiurg Animation';
 
   onProgress?.('Квантование общей палитры...', 15);
-  const maxColors =
-    project.colorFx.paletteLimit > 0 ? Math.min(256, project.colorFx.paletteLimit) : 128;
-  const quantized = buildSharedPalette(frames, maxColors);
+  const quantized = buildSharedPalette(frames, exportPaletteLimit(project, 128));
 
   // Reconstruct lossless PNG frames from quantized palette so PNG and atlas match byte-for-byte!
+  const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
   const manifestFrames: { file: string; sha256: string }[] = [];
   let posterPng: Uint8Array | null = null;
@@ -228,9 +241,7 @@ export function exportDemiurgHeaderFromFrames(
   frames: ImageData[],
   project: StudioProject
 ): DemiurgHeaderExport {
-  const maxColors =
-    project.colorFx.paletteLimit > 0 ? Math.min(256, project.colorFx.paletteLimit) : 64;
-  const quantized = buildSharedPalette(frames, maxColors);
+  const quantized = buildSharedPalette(frames, exportPaletteLimit(project, 64));
   return generateDemiurgCppHeader(
     quantized,
     project.timing.fps,

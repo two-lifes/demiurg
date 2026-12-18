@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 declare module 'gifenc' {
   export function GIFEncoder(): {
     writeFrame(

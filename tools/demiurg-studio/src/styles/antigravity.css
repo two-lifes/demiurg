@@ -427,6 +427,28 @@ button {
   text-overflow: ellipsis;
 }
 
+.horse-template {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+}
+.horse-template:hover {
+  border-color: var(--border-strong);
+}
+.horse-template img {
+  width: 68px;
+  height: 44px;
+  object-fit: cover;
+  object-position: center bottom;
+  border-radius: 4px;
+}
+.horse-template .preset-item-sub {
+  display: block;
+  margin-top: 3px;
+}
+
 .rail-footer {
   padding: 10px 12px;
   border-top: 1px solid var(--border-subtle);
